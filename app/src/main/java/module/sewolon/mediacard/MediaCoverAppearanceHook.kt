@@ -14,6 +14,7 @@ import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
@@ -45,6 +46,9 @@ internal object MediaCoverAppearanceHook {
     private const val OEM_BITMAP_PROCESSOR = "com.heytap.log.strategy.f"
     private const val MEDIA_SECTION_BINDER =
         "com.oplus.systemui.plugins.shared.template.section.media.s1"
+    private const val CARD_STATE_ANIMATOR =
+        "com.oplus.systemui.plugins.shared.template.animator.media.card.b"
+    private const val IMMERSIVE_STATE = 2
     private const val MEDIA_MODEL =
         "com.oplus.systemui.plugins.shared.data.media.model.y"
     private const val MEDIA_CARD_PAGE_ROOT =
@@ -63,6 +67,7 @@ internal object MediaCoverAppearanceHook {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bypassArtworkSourceHook = ThreadLocal<Boolean>()
     private val states = WeakHashMap<View, CoverState>()
+    private val nativeAppearance = HookFeatureConfig.Settings(master = false)
     private val lastLoggedArtworkCandidates = WeakHashMap<View, String>()
     private val artworkOverridesByCover = WeakHashMap<View, WeakHashMap<Bitmap, PendingArtworkOverride>>()
     private val backgroundClickTargets = WeakHashMap<View, WeakReference<View>>()
@@ -91,6 +96,8 @@ internal object MediaCoverAppearanceHook {
         @Volatile var nativeCardHostHeight: Int,
         val nativeProgressContainer: ProgressContainerSnapshot?,
         @Volatile var bitmap: Bitmap?,
+        @Volatile var inImmersive: Boolean = false,
+        var compactStyleApplied: Boolean = false,
         @Volatile var coverDisplayBitmap: Bitmap? = null,
         @Volatile var nativeEffectBitmap: Bitmap? = null,
         @Volatile var highResolutionBitmap: Bitmap? = null,
@@ -208,6 +215,7 @@ internal object MediaCoverAppearanceHook {
 
     fun install(loader: ClassLoader) {
         HookRuntime.addSettingsListener(settingsListener)
+        installImmersiveAppearanceHooks(loader)
         installArtworkSourceDiagnostics(loader)
         runCatching {
             val viewClass = Reflect.findClass(ROTATABLE_IMAGE_VIEW, loader)
@@ -235,7 +243,7 @@ internal object MediaCoverAppearanceHook {
                     }
                     state.nativeEffectBitmap = effectBitmap
                     state.highResolutionBitmap = candidate?.bitmap
-                    val useHighResolutionCover = adaptiveWidth && !mode.isBackground
+                    val useHighResolutionCover = !state.inImmersive && adaptiveWidth && !mode.isBackground
                     val processedBitmap = if (useHighResolutionCover && candidate != null) {
                         createOemProcessedCoverBitmap(
                             cover = view,
@@ -276,7 +284,9 @@ internal object MediaCoverAppearanceHook {
                             )
                         }
                     }
-                    mainHandler.post { applyAppearance(view, state, HookRuntime.settingsSnapshot()) }
+                    if (!state.inImmersive) {
+                        mainHandler.post { applyAppearance(view, state, HookRuntime.settingsSnapshot()) }
+                    }
                     result
                 },
             )
@@ -284,13 +294,72 @@ internal object MediaCoverAppearanceHook {
         }.onFailure { HookRuntime.installWarn("Media cover appearance hook unavailable", it) }
     }
 
+    private fun installImmersiveAppearanceHooks(loader: ClassLoader) {
+        val loaderId = System.identityHashCode(loader)
+        runCatching {
+            val animator = Reflect.findClass(CARD_STATE_ANIMATOR, loader)
+            val build = animator.getDeclaredMethod(
+                "a", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                Bundle::class.java, Boolean::class.javaPrimitiveType,
+            )
+            val art = animator.getDeclaredField("g").apply { isAccessible = true }
+            HookRuntime.hook("plugin:media-cover-animation-style:$loaderId", build, XposedInterface.Hooker { chain ->
+                val from = chain.args[0]
+                val to = chain.args[1]
+                if (from != to && (from == IMMERSIVE_STATE || to == IMMERSIVE_STATE)) {
+                    (art.get(chain.thisObject) as? View)?.let { setImmersiveAppearance(it, to == IMMERSIVE_STATE) }
+                }
+                chain.proceed()
+            })
+        }.onFailure { HookRuntime.installWarn("Media cover animation handoff unavailable", it) }
+
+        runCatching {
+            val section = Reflect.findClass(MEDIA_SECTION_BINDER, loader)
+            val update = section.getDeclaredMethod("q", section)
+            val immersive = section.getDeclaredField("i0").apply { isAccessible = true }
+            HookRuntime.deoptimize(update)
+            HookRuntime.hook("plugin:media-cover-section-style:$loaderId", update, XposedInterface.Hooker { chain ->
+                val owner = chain.args[0] ?: return@Hooker chain.proceed()
+                val active = immersive.get(owner) as? Boolean ?: return@Hooker chain.proceed()
+                val cover = findAlbumArtView(owner) ?: return@Hooker chain.proceed()
+                if (active) setImmersiveAppearance(cover, true)
+                val result = chain.proceed()
+                // On exit q() writes VISIBLE, including when the compact style uses bg_1 instead.
+                if (!active) setImmersiveAppearance(cover, false, afterNativeExit = true)
+                result
+            })
+        }.onFailure { HookRuntime.installWarn("Media cover immersive state unavailable", it) }
+    }
+
+    private fun setImmersiveAppearance(cover: View, active: Boolean, afterNativeExit: Boolean = false) {
+        val state = synchronized(states) {
+            states[cover] ?: if (active) createState(cover).also { states[cover] = it } else return
+        }
+        if (state.inImmersive == active && !(afterNativeExit && state.compactStyleApplied)) return
+        HookRuntime.runtimeInfo {
+            "Media cover immersive=$active, view=${System.identityHashCode(cover)}, compactStyle=${state.compactStyleApplied}"
+        }
+        if (active) {
+            if (state.compactStyleApplied || state.highResolutionArtworkApplied) {
+                applyAppearance(cover, state, nativeAppearance)
+            }
+            state.inImmersive = true
+        } else {
+            state.inImmersive = false
+            applyAppearance(cover, state, HookRuntime.settingsSnapshot())
+        }
+    }
+
     private fun installArtworkSourceDiagnostics(loader: ClassLoader) {
         runCatching {
             val sectionClass = Reflect.findClass(MEDIA_SECTION_BINDER, loader)
             val modelClass = Reflect.findClass(MEDIA_MODEL, loader)
-            val bind = sectionClass.declaredMethods.firstOrNull { method ->
-                method.returnType == Void.TYPE && method.parameterTypes.contentEquals(arrayOf(modelClass))
-            } ?: error("No media-section binder method accepts ${modelClass.name}")
+            // F(y) binds the bitmap. A(y) and G(y) accept the same model but update other parts.
+            val bind = runCatching { sectionClass.getDeclaredMethod("F", modelClass) }.getOrElse {
+                sectionClass.declaredMethods.single { method ->
+                    method.returnType == Void.TYPE && method.parameterTypes.contentEquals(arrayOf(modelClass))
+                }
+            }
             HookRuntime.hook(
                 "plugin:media-cover-art-source-candidates:${System.identityHashCode(loader)}:${bind.name}",
                 bind,
@@ -298,6 +367,11 @@ internal object MediaCoverAppearanceHook {
                     val section = chain.thisObject
                     val cover = section?.let(::findAlbumArtView)
                     val model = chain.args.getOrNull(0)
+                    if (cover != null && synchronized(states) { !states.containsKey(cover) } &&
+                        runCatching { Reflect.field(section, "i0") == true }.getOrDefault(false)
+                    ) {
+                        setImmersiveAppearance(cover, true)
+                    }
                     if (cover != null && model != null) {
                         val candidates = runCatching { findArtworkBitmapCandidates(model) }
                             .getOrElse {
@@ -415,6 +489,11 @@ internal object MediaCoverAppearanceHook {
 
     private fun findAlbumArtView(section: Any): View? {
         if (section is View && isAlbumArtView(section)) return section
+        val root = runCatching { Reflect.field(section, "l") as? ViewGroup }.getOrNull()
+        if (root != null) {
+            val id = resourceId(root.resources, "img_album_art")
+            if (id != 0) root.findViewById<View>(id)?.let { return it }
+        }
         instanceFields(section.javaClass).forEach { field ->
             val value = readFieldValue(section, field) as? View ?: return@forEach
             if (isAlbumArtView(value)) return value
@@ -581,7 +660,14 @@ internal object MediaCoverAppearanceHook {
             if (justEnabledLogs) {
                 tracked.forEach { (_, state) -> clearBackgroundOutlineLogDedup(state) }
             }
-            tracked.forEach { (view, state) -> applyAppearance(view, state, settings) }
+            tracked.forEach { (view, state) ->
+                val immersive = MusicPluginHooks.boundImmersiveState(view)
+                if (immersive != null && immersive != state.inImmersive) {
+                    setImmersiveAppearance(view, immersive)
+                } else {
+                    applyAppearance(view, state, settings)
+                }
+            }
         }
     }
 
@@ -606,14 +692,14 @@ internal object MediaCoverAppearanceHook {
 
     private fun scheduleBackgroundMarginRepair(cover: View, state: CoverState, trigger: String) {
         val settings = HookRuntime.settingsSnapshot()
-        if (!settings.master || !settings.mediaCoverMode.isBackground) return
+        if (state.inImmersive || !settings.master || !settings.mediaCoverMode.isBackground) return
         state.pendingBackgroundMarginRepair?.let(mainHandler::removeCallbacks)
         lateinit var repair: Runnable
         repair = Runnable {
             if (state.pendingBackgroundMarginRepair !== repair) return@Runnable
             state.pendingBackgroundMarginRepair = null
             val currentSettings = HookRuntime.settingsSnapshot()
-            if (!currentSettings.master || !currentSettings.mediaCoverMode.isBackground) return@Runnable
+            if (state.inImmersive || !currentSettings.master || !currentSettings.mediaCoverMode.isBackground) return@Runnable
             if (synchronized(states) { states[cover] !== state }) return@Runnable
 
             val host = findCardHost(cover) ?: return@Runnable
@@ -648,8 +734,10 @@ internal object MediaCoverAppearanceHook {
         state: CoverState,
         settings: HookFeatureConfig.Settings,
     ) {
+        if (state.inImmersive || synchronized(states) { states[cover] !== state }) return
         val mode = if (settings.master) settings.mediaCoverMode else HookFeatureConfig.MediaCoverMode.SMALL
         val adaptiveWidth = settings.master && settings.mediaCoverAdaptiveWidth
+        state.compactStyleApplied = mode != HookFeatureConfig.MediaCoverMode.SMALL || adaptiveWidth
         val useHighResolutionCover = adaptiveWidth && !mode.isBackground
         val rawHighResolutionBitmap = state.highResolutionBitmap?.takeUnless { it.isRecycled }
         val processedHighResolutionCover = if (useHighResolutionCover && rawHighResolutionBitmap != null) {
@@ -1667,12 +1755,53 @@ internal object MediaCoverAppearanceHook {
             }
         }
 
+    /** Release the outgoing renderer's layout before measuring a card already on screen. */
+    internal fun adoptCoversAfterReload(views: List<View>, previousLoader: ClassLoader) {
+        runCatching {
+            val renderer = Reflect.findClass(MediaCoverAppearanceHook::class.java.name, previousLoader)
+            val previous = Reflect.staticField(renderer, "INSTANCE") ?: return
+            val snapshots = Reflect.staticField(renderer, "states") as? MutableMap<*, *> ?: return
+            val apply = renderer.declaredMethods.single {
+                it.name == "applyAppearance" && it.parameterTypes.size == 3
+            }.apply { isAccessible = true }
+            val neutral = apply.parameterTypes[2].getDeclaredConstructor().newInstance()
+            views.forEach { cover ->
+                val snapshot = synchronized(snapshots) { snapshots[cover] } ?: return@forEach
+                runCatching {
+                    val wasVisible = cover.visibility
+                    val active = MusicPluginHooks.boundImmersiveState(cover) == true
+                    val usedBackground = Reflect.field(snapshot, "artworkBackgroundApplied") == true
+                    bypassArtworkSourceHook.set(true)
+                    try {
+                        apply.invoke(previous, cover, snapshot, neutral)
+                    } finally {
+                        bypassArtworkSourceHook.remove()
+                    }
+                    val state = createState(cover).copy(
+                        nativeWidth = Reflect.intField(snapshot, "nativeWidth"),
+                        nativeHeight = Reflect.intField(snapshot, "nativeHeight"),
+                        nativeVisibility = Reflect.intField(snapshot, "nativeVisibility"),
+                        nativeEffectBitmap = Reflect.field(snapshot, "nativeEffectBitmap") as? Bitmap,
+                        highResolutionBitmap = Reflect.field(snapshot, "highResolutionBitmap") as? Bitmap,
+                        inImmersive = active,
+                    )
+                    state.coverDisplayBitmap = state.nativeEffectBitmap
+                    synchronized(states) { states[cover] = state }
+                    synchronized(snapshots) { snapshots.remove(cover) }
+                    if (active && !usedBackground) cover.visibility = wasVisible
+                    if (!active) applyAppearance(cover, state, HookRuntime.settingsSnapshot())
+                }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot restore the previous layout of a media cover" } }
+            }
+        }.onFailure { HookRuntime.runtimeWarn(it) { "Previous media cover snapshots unavailable" } }
+    }
+
     internal fun restoreBackgroundClickTargetsAfterHotReload(targets: List<Pair<View, View>>) {
         targets.forEach { (background, cover) ->
-            synchronized(backgroundClickTargets) {
-                backgroundClickTargets[background] = WeakReference(cover)
-            }
             background.post {
+                val settings = HookRuntime.settingsSnapshot()
+                if (!settings.master || !settings.mediaCoverMode.isBackground) return@post
+                if (synchronized(states) { states[cover]?.inImmersive == true }) return@post
+                synchronized(backgroundClickTargets) { backgroundClickTargets[background] = WeakReference(cover) }
                 installBackgroundTouchTracking(background)
                 installBackgroundClickTracking(background)
             }
@@ -2268,8 +2397,9 @@ internal object MediaCoverAppearanceHook {
         val width: Int
         when (mode) {
             HookFeatureConfig.MediaCoverMode.SMALL -> {
+                if (!adaptiveWidth) return CoverSize(state.nativeWidth, state.nativeHeight)
                 height = state.nativeHeight.takeIf { it > 0 } ?: defaultArtSize(cover.resources)
-                width = if (adaptiveWidth && bitmap != null) {
+                width = if (bitmap != null) {
                     adaptiveWidth(cover, state, bitmap, height)
                 } else {
                     state.nativeWidth

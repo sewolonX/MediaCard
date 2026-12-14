@@ -8,6 +8,8 @@
     <string name="settings_scope_incomplete_summary">Enable both com.android.systemui and com.oplus.notificationmanager in the module scope</string>
     <string name="settings_swipe">Protect against swipe dismissal</string>
     <string name="settings_swipe_summary">Prevent horizontal swipes from dismissing the media card</string>
+    <string name="settings_lockscreen_lyrics_whitelist">Show lock screen lyrics</string>
+    <string name="settings_lockscreen_lyrics_whitelist_summary">Allow all media players to show lock screen lyrics</string>
     <string name="settings_native_media_controls">Native media notifications</string>
     <string name="settings_native_media_controls_summary">Turn Android native media notifications on or off</string>
     <string name="settings_native_media_controls_no_root">No ROOT permission to execute command</string>

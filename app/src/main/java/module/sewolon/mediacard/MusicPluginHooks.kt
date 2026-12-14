@@ -1,37 +1,34 @@
 package module.sewolon.mediacard
 
 import android.app.KeyguardManager
-import android.content.Context
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.StatusBarNotification
 import android.view.View
+import android.view.ViewConfiguration
 import io.github.libxposed.api.XposedInterface
-import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.util.Collections
-import java.util.HashMap
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
-/** Keeps the existing expanded music card in the notification center on the plugin's card page. */
+/** Routes notification-center taps and forwards native lock-screen cover clicks. */
 private class AlbumArtClickListener(
     @Volatile var nativeListener: View.OnClickListener?,
 ) : View.OnClickListener {
     override fun onClick(view: View) {
-        if (!HookRuntime.settingsSnapshot().master || !MusicPluginHooks.routeAlbumArtClick(view)) {
-            nativeListener?.onClick(view)
-        }
+        val original = nativeListener
+        if (HookRuntime.settingsSnapshot().master && MusicPluginHooks.routeAlbumArtClick(view, original)) return
+        original?.onClick(view)
     }
 }
 
 internal object MusicPluginHooks {
     private const val PARSER = "com.oplus.systemui.plugins.shared.data.parse.r"
-    private const val MODEL = "com.oplus.systemui.plugins.shared.data.model.f"
-    private const val WRAPPER = "com.oplus.systemui.plugins.shared.template.wrapper.impl.h"
     private const val ALBUM_ART_RESOURCE_NAME = "com.oplus.systemui.plugins:id/img_album_art"
     private const val ALBUM_ART_CLICK_LISTENER_CLASS = "module.sewolon.mediacard.AlbumArtClickListener"
     private class AlbumArtClickState {
@@ -39,7 +36,6 @@ internal object MusicPluginHooks {
         @Volatile var wrapper: AlbumArtClickListener? = null
     }
 
-    private val parsedMusicModels = WeakIdentitySet()
     private val albumArtClickStates = Collections.synchronizedMap(WeakHashMap<View, AlbumArtClickState>())
     private val lastParserDiagnostic = AtomicReference<String>()
     private val lastConsumerDiagnostics = ConcurrentHashMap<String, String>()
@@ -52,49 +48,17 @@ internal object MusicPluginHooks {
                 XposedInterface.Hooker { chain ->
                     val result = chain.proceed()
                     val sbn = chain.args.getOrNull(0) as? StatusBarNotification
-                    if (isMusicNotification(sbn)) {
+                    if (HookRuntime.isLogsEnabled() && isMusicNotification(sbn)) {
                         val model = runCatching { Reflect.field(requireNotNull(result), "a") }.getOrNull()
-                        if (model != null) parsedMusicModels.add(model)
-                        if (HookRuntime.isLogsEnabled()) {
-                            val cardTemplate = runCatching {
-                                (Reflect.field(requireNotNull(model), "a") as? Map<*, *>)?.get("card") != null
-                            }.getOrDefault(false)
-                            val state = "Music plugin parsed: model=${model != null}, cardTemplate=$cardTemplate"
-                            if (lastParserDiagnostic.getAndSet(state) != state) HookRuntime.info(state)
-                        }
+                        val cardTemplate = runCatching {
+                            (Reflect.field(requireNotNull(model), "a") as? Map<*, *>)?.get("card") != null
+                        }.getOrDefault(false)
+                        val state = "Music plugin parsed: model=${model != null}, cardTemplate=$cardTemplate"
+                        if (lastParserDiagnostic.getAndSet(state) != state) HookRuntime.info(state)
                     }
                     result
                 })
         }.onFailure { HookRuntime.installWarn("Music plugin parser hook unavailable", it) }
-
-        runCatching {
-            val model = Reflect.findClass(MODEL, loader)
-            val wrapper = Reflect.findClass(WRAPPER, loader)
-            val constructor = wrapper.getDeclaredConstructor(
-                Context::class.java, Context::class.java, Handler::class.java, Bundle::class.java, model,
-            )
-            HookRuntime.hook("plugin:music-expanded-card:${System.identityHashCode(loader)}", constructor,
-                XposedInterface.Hooker { chain ->
-                    val bundle = chain.args.getOrNull(3) as? Bundle ?: return@Hooker chain.proceed()
-                    val cardModel = chain.args.getOrNull(4) ?: return@Hooker chain.proceed()
-                    if (!parsedMusicModels.contains(cardModel)) return@Hooker chain.proceed()
-                    val context = chain.args.getOrNull(0) as? Context ?: return@Hooker chain.proceed()
-                    if (runCatching {
-                            context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
-                        }.getOrDefault(true)
-                    ) return@Hooker chain.proceed()
-                    val hasCardTemplate = runCatching {
-                        (Reflect.field(cardModel, "a") as? Map<*, *>)?.get("card") != null
-                    }.getOrDefault(false)
-                    if (!bundle.getBoolean("isNotificationCard", false) || !hasCardTemplate) {
-                        return@Hooker chain.proceed()
-                    }
-                    val args = chain.args.toTypedArray()
-                    args[3] = Bundle(bundle).apply { putBoolean("isNotificationCard", false) }
-                    chain.proceed(args)
-                })
-            HookRuntime.installInfo("Music notification-center expanded template hook installed")
-        }.onFailure { HookRuntime.installWarn("Music expanded-card hook unavailable", it) }
 
         installConsumerDiagnostics(loader)
         installAlbumArtViewTracking(loader)
@@ -116,10 +80,8 @@ internal object MusicPluginHooks {
                         val section = chain.thisObject ?: return@Hooker result
                         val view = runCatching { Reflect.field(section, "e") as? View }.getOrNull()
                             ?: return@Hooker result
-                        // In both supplied lock-screen hierarchies this ImageView is not clickable.
-                        // The binder hook installs the click wrapper after the OEM has bound its
-                        // listener, keeping click routing scoped to this exact media-card view.
-                        view.isClickable = true
+                        // T0 has just installed its per-card immersive click listener on this view.
+                        installAlbumArtClickRouting(view)
                         if (HookRuntime.isLogsEnabled()) {
                             HookRuntime.info(
                                 "OEM media cover View bound: class=${view.javaClass.name}, " +
@@ -167,7 +129,17 @@ internal object MusicPluginHooks {
     }
 
     internal fun restoreAlbumArtClickRoutingAfterHotReload(views: List<View>) {
-        views.forEach(::installAlbumArtClickRouting)
+        if (views.isEmpty()) return
+        val restore = Runnable {
+            val previousLoader = views.firstNotNullOfOrNull { view ->
+                val type = runCatching { readOnClickListener(view)?.javaClass }.getOrNull()
+                type?.takeIf { it.name == ALBUM_ART_CLICK_LISTENER_CLASS && it != AlbumArtClickListener::class.java }
+                    ?.classLoader
+            }
+            if (previousLoader != null) MediaCoverAppearanceHook.adoptCoversAfterReload(views, previousLoader)
+            views.forEach(::installAlbumArtClickRouting)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) restore.run() else Handler(Looper.getMainLooper()).post(restore)
     }
 
     private fun unwrapPreviousClickListener(listener: View.OnClickListener?): View.OnClickListener? {
@@ -188,13 +160,17 @@ internal object MusicPluginHooks {
     }
 
     /** Route clicks from the exact album-art image according to the active SystemUI surface. */
-    internal fun routeAlbumArtClick(view: View): Boolean {
+    internal fun routeAlbumArtClick(view: View, original: View.OnClickListener?): Boolean {
         val keyguardLocked = runCatching {
-            view.context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
-        }.getOrDefault(true)
+            view.context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked
+        }.getOrNull() ?: return false
+        if (keyguardLocked) {
+            HookRuntime.runtimeInfo { "Lock-screen media cover click: nativeListener=${original?.javaClass?.name}" }
+            return original == null && openBoundLockScreenCard(view)
+        }
         MediaCoverAppearanceHook.repairBackgroundMarginForCard(
             view,
-            if (keyguardLocked) "lock-screen-cover-click" else "album-art-click",
+            "album-art-click",
         )
         val notificationPanelExpanded = MusicMediaRowHook.isNotificationCenterForeground()
         val notificationCenterSurface = notificationPanelExpanded && !keyguardLocked
@@ -225,18 +201,55 @@ internal object MusicPluginHooks {
             return true
         }
 
-        if (keyguardLocked) {
-            val dispatched = MusicMediaRowHook.requestActiveLockScreenMusicRow()
-            if (HookRuntime.isLogsEnabled()) {
-                HookRuntime.info("Lock-screen album-art click consumed: native music expansion dispatched=$dispatched")
-            }
-            // Never let the enclosing card's app PendingIntent turn this cover tap into an app
-            // launch (which would show the credential bouncer instead of the music lock screen).
-            return true
-        }
-
         return false
     }
+
+    /** A card prepared without T0 still has the page listener assigned to its own bound section. */
+    private fun openBoundLockScreenCard(cover: View): Boolean = runCatching {
+        val section = boundMediaSection(cover) ?: return false
+        if (Reflect.field(section, "i0") == true) return false
+        val listener = Reflect.field(section, "b0") ?: return false
+
+        // The stock album-art listener supplies the current artwork (241), then asks to expand (201).
+        runCatching {
+            val viewModel = Reflect.field(section, "k")
+            val media = viewModel?.let { Reflect.field(it, "k") }
+            val flow = media?.let { Reflect.field(it, "b") }
+            val model = flow?.let { Reflect.call(it, "getValue") }
+            val album = model?.let { Reflect.field(it, "a") }
+            val artwork = album?.let { Reflect.field(it, "b") } as? Bitmap
+            if (artwork != null && !artwork.isRecycled) {
+                Reflect.call(listener, "onStatusChanged", "onExtensionClick", Bundle().apply {
+                    putInt("from", 241)
+                    putParcelable("albumArtIcon", artwork)
+                })
+            }
+        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot supply artwork for the lock-screen transition" } }
+        Reflect.call(listener, "onStatusChanged", "onExtensionClick", Bundle().apply { putInt("from", 201) })
+        HookRuntime.runtimeInfo { "Requested lock-screen expansion from the tapped media page" }
+        true
+    }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot open the tapped lock-screen media page" } }
+        .getOrDefault(false)
+
+    private fun boundMediaSection(cover: View): Any? {
+        val pagerId = cover.resources.getIdentifier("music_viewpager", "id", "com.oplus.systemui.plugins")
+        if (pagerId == 0) return null
+        var item: View = cover
+        while (true) {
+            val parent = item.parent as? View ?: return null
+            if ((parent.parent as? View)?.id == pagerId) {
+                val holder = Reflect.call(parent, "getChildViewHolder", item) ?: return null
+                if (holder.javaClass.name != "com.oplus.systemui.plugins.shared.template.section.media.c1") return null
+                return Reflect.field(holder, "b")
+            }
+            item = parent
+        }
+    }
+
+    internal fun boundImmersiveState(cover: View): Boolean? = runCatching {
+        val section = boundMediaSection(cover) ?: return null
+        Reflect.field(section, "i0") as? Boolean
+    }.getOrNull()
 
     private fun isAlbumArtView(view: View): Boolean {
         val id = view.id
@@ -299,9 +312,13 @@ internal object MusicPluginHooks {
 /** Preserve the selected media item when the OEM multi-player list inserts a newly active player. */
 private object MusicCarouselStabilityHook {
     private const val PACKAGE = "com.oplus.systemui.plugins.shared.template.section.media."
-    private class PagerTouchState(val view: WeakReference<View>) {
+    private const val MAX_RESTORE_ATTEMPTS = 8
+    private class PagerTouchState(val view: WeakReference<View>, val section: WeakReference<Any>) {
         @Volatile var nativeListener: View.OnTouchListener? = null
         @Volatile var wrapper: View.OnTouchListener? = null
+        var downX = 0f
+        var downY = 0f
+        var gestureHandled = false
     }
     private data class PendingRestore(val view: WeakReference<View>, val callback: Runnable)
 
@@ -345,7 +362,7 @@ private object MusicCarouselStabilityHook {
                 val newItems = chain.args.getOrNull(0) as? List<*> ?: return@Hooker chain.proceed()
                 val pager = runCatching { Reflect.field(sectionInstance, "s") }.getOrNull()
                     ?: return@Hooker chain.proceed()
-                ensurePagerTouchTracking(pager)
+                ensurePagerTouchTracking(pager, sectionInstance)
                 val selectedIndex = runCatching { Reflect.call(pager, "getCurrentItem") as? Int }
                     .getOrNull() ?: return@Hooker chain.proceed()
                 val pendingKey = pendingSelection[sectionInstance]
@@ -353,9 +370,10 @@ private object MusicCarouselStabilityHook {
                     ?: return@Hooker chain.proceed()
                 val oldKeys = oldItems.filterNotNull().mapNotNull { mediaKey(stableKey, it) }
                 val newKeys = newItems.filterNotNull().mapNotNull { mediaKey(stableKey, it) }
-                val keyOrderChanged = oldKeys != newKeys
+                val newPlayerInserted = newItems.size > oldItems.size &&
+                    oldKeys.all { it in newKeys }
                 val selectionRetained = selectedKey in newKeys
-                if (keyOrderChanged && selectionRetained) {
+                if (newPlayerInserted && selectionRetained) {
                     pendingSelection[sectionInstance] = selectedKey
                     if (HookRuntime.isLogsEnabled()) {
                         HookRuntime.info(
@@ -378,7 +396,7 @@ private object MusicCarouselStabilityHook {
                     )
                 }
                 val result = chain.proceed()
-                if ((keyOrderChanged || pendingKey != null) && selectionRetained) {
+                if ((newPlayerInserted || pendingKey != null) && selectionRetained) {
                     // The adapter diff commits asynchronously, and some updates do not call the
                     // section reset method. Restore by media key after every retained reorder.
                     postSelectionRestore(sectionInstance, pager, receiver, selectedKey, stableKey, 0)
@@ -395,7 +413,7 @@ private object MusicCarouselStabilityHook {
                 if (requested != 0) return@Hooker chain.proceed()
                 val pager = runCatching { Reflect.field(instance, "s") }.getOrNull()
                     ?: return@Hooker chain.proceed()
-                ensurePagerTouchTracking(pager)
+                ensurePagerTouchTracking(pager, instance)
                 val adapter = runCatching { Reflect.field(instance, "t") }.getOrNull()
                     ?: return@Hooker chain.proceed()
                 val currentIndex = runCatching { Reflect.call(pager, "getCurrentItem") as? Int }
@@ -436,19 +454,13 @@ private object MusicCarouselStabilityHook {
                     val isMediaPager = runCatching { Reflect.intField(callbackObject, "a") == 1 }
                         .getOrDefault(false)
                     if (isMediaPager && sectionInstance != null) {
-                        if (programmaticPageChange.remove(sectionInstance) == null) {
-                            val pager = runCatching { Reflect.field(sectionInstance, "s") }.getOrNull()
-                            val touchedAt = pager?.let { lastPagerTouch[it] } ?: 0L
-                            val userGesture = android.os.SystemClock.uptimeMillis() - touchedAt < 1000L
-                            if (!userGesture) return@Hooker chain.proceed()
-                            val abandoned = pendingSelection.remove(sectionInstance)
-                            if (abandoned != null && HookRuntime.isLogsEnabled()) {
-                                val selectedPage = chain.args.getOrNull(0) as? Int
-                                HookRuntime.info(
-                                    "Media carousel selection changed before restore: page=$selectedPage, " +
-                                        "pending=${mediaKeyForLog(abandoned)}; keeping user choice"
-                                )
-                            }
+                        val pager = runCatching { Reflect.field(sectionInstance, "s") }.getOrNull()
+                        val touchedAt = pager?.let { lastPagerTouch[it] } ?: 0L
+                        val userGesture = android.os.SystemClock.uptimeMillis() - touchedAt < 1000L
+                        if (userGesture) {
+                            cancelPendingSelection(sectionInstance)
+                        } else {
+                            programmaticPageChange.remove(sectionInstance)
                         }
                     }
                     chain.proceed()
@@ -458,10 +470,10 @@ private object MusicCarouselStabilityHook {
     }
 
     /** Track touches only on the OEM media section's pager, preserving its current listener. */
-    private fun ensurePagerTouchTracking(pager: Any) {
+    private fun ensurePagerTouchTracking(pager: Any, section: Any) {
         val view = pager as? View ?: return
         val state = synchronized(pagerTouchStates) {
-            pagerTouchStates[view]?.get() ?: PagerTouchState(WeakReference(view)).also {
+            pagerTouchStates[view]?.get() ?: PagerTouchState(WeakReference(view), WeakReference(section)).also {
                 pagerTouchStates[view] = WeakReference(it)
             }
         }
@@ -477,12 +489,39 @@ private object MusicCarouselStabilityHook {
                 if (event.actionMasked != android.view.MotionEvent.ACTION_CANCEL) {
                     state.view.get()?.let { lastPagerTouch[it] = android.os.SystemClock.uptimeMillis() }
                 }
+                when (event.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        state.downX = event.x
+                        state.downY = event.y
+                        state.gestureHandled = false
+                    }
+                    android.view.MotionEvent.ACTION_MOVE -> {
+                        val dx = event.x - state.downX
+                        val dy = event.y - state.downY
+                        val slop = ViewConfiguration.get(touchedView.context).scaledTouchSlop
+                        if (!state.gestureHandled && kotlin.math.abs(dx) > slop &&
+                            kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                            state.gestureHandled = true
+                            state.section.get()?.let(::cancelPendingSelection)
+                        }
+                    }
+                }
                 state.nativeListener?.onTouch(touchedView, event) ?: false
             }.also { state.wrapper = it }
         }
         if (current !== wrapper) {
             state.nativeListener = current
             view.setOnTouchListener(wrapper)
+        }
+    }
+
+    private fun cancelPendingSelection(section: Any) {
+        pendingSelection.remove(section)
+        programmaticPageChange.remove(section)
+        synchronized(pendingRestoreCallbacks) {
+            pendingRestoreCallbacks.remove(section)?.let { pending ->
+                pending.view.get()?.removeCallbacks(pending.callback)
+            }
         }
     }
 
@@ -528,12 +567,12 @@ private object MusicCarouselStabilityHook {
                         )
                     }
                 }
-                if (attempt < 100) {
+                if (attempt < MAX_RESTORE_ATTEMPTS) {
                     postSelectionRestore(section, pager, adapter, selectedKey, stableKey, attempt + 1)
                 } else {
                     pendingSelection.remove(section)
                 }
-            } else if (attempt < 100) {
+            } else if (attempt < MAX_RESTORE_ATTEMPTS) {
                 postSelectionRestore(section, pager, adapter, selectedKey, stableKey, attempt + 1)
             } else {
                 pendingSelection.remove(section)
@@ -592,45 +631,4 @@ private object MusicCarouselStabilityHook {
 
     private fun mediaKey(stableKey: java.lang.reflect.Method, media: Any): String? =
         runCatching { stableKey.invoke(null, media) as? String }.getOrNull()
-}
-
-/** Weak identity set for models passed between the parser and expanded-card wrapper. */
-private class WeakIdentitySet {
-    private val collected = ReferenceQueue<Any>()
-    private val values = HashMap<IdentityReference, Unit>()
-
-    @Synchronized
-    fun add(value: Any) {
-        purgeCollected()
-        values.putIfAbsent(IdentityReference(value, collected), Unit)
-    }
-
-    @Synchronized
-    fun contains(value: Any): Boolean {
-        purgeCollected()
-        return values.containsKey(IdentityReference(value))
-    }
-
-    private fun purgeCollected() {
-        while (true) {
-            val reference = collected.poll() as? IdentityReference ?: return
-            values.remove(reference)
-        }
-    }
-
-    private class IdentityReference(
-        value: Any,
-        queue: ReferenceQueue<Any>? = null,
-    ) : WeakReference<Any>(value, queue) {
-        private val identityHash = System.identityHashCode(value)
-
-        override fun hashCode(): Int = identityHash
-
-        override fun equals(other: Any?): Boolean {
-            if (this === other) return true
-            if (other !is IdentityReference || identityHash != other.identityHash) return false
-            val value = get()
-            return value != null && value === other.get()
-        }
-    }
 }

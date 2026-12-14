@@ -8,6 +8,8 @@
     <string name="settings_scope_incomplete_summary">请在模块作用域中同时启用 com.android.systemui 和 com.oplus.notificationmanager</string>
     <string name="settings_swipe">防止滑动移除</string>
     <string name="settings_swipe_summary">阻止左右滑动移除媒体卡片</string>
+    <string name="settings_lockscreen_lyrics_whitelist">展示锁屏歌词</string>
+    <string name="settings_lockscreen_lyrics_whitelist_summary">锁屏歌词放行所有媒体播放器</string>
     <string name="settings_native_media_controls">原生媒体通知</string>
     <string name="settings_native_media_controls_summary">开启或关闭安卓原生媒体通知</string>
     <string name="settings_native_media_controls_no_root">无ROOT权限执行命令</string>

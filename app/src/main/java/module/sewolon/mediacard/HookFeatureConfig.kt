@@ -10,6 +10,7 @@ internal object HookFeatureConfig {
     const val LOGS = "logs_enabled"
     const val MEDIA_COVER_MODE = "media_cover_mode"
     const val MEDIA_COVER_ADAPTIVE_WIDTH = "media_cover_adaptive_width"
+    const val LOCKSCREEN_LYRICS_WHITELIST = "lockscreen_lyrics_whitelist"
 
     private val swipeProtectionHookIds = setOf(
         "systemui:music-row-gesture-enabled",
@@ -42,6 +43,7 @@ internal object HookFeatureConfig {
         val logsEnabled: Boolean = false,
         val mediaCoverMode: MediaCoverMode = MediaCoverMode.SMALL,
         val mediaCoverAdaptiveWidth: Boolean = false,
+        val lockscreenLyricsWhitelist: Boolean = false,
     )
 
     fun read(preferences: SharedPreferences?): Settings {
@@ -52,6 +54,7 @@ internal object HookFeatureConfig {
             logsEnabled = prefs.getBoolean(LOGS, false),
             mediaCoverMode = MediaCoverMode.fromStoredValue(prefs.getString(MEDIA_COVER_MODE, null)),
             mediaCoverAdaptiveWidth = prefs.getBoolean(MEDIA_COVER_ADAPTIVE_WIDTH, false),
+            lockscreenLyricsWhitelist = prefs.getBoolean(LOCKSCREEN_LYRICS_WHITELIST, false),
         )
     }
 
@@ -60,6 +63,7 @@ internal object HookFeatureConfig {
         SWIPE -> settings.copy(swipe = value)
         LOGS -> settings.copy(logsEnabled = value)
         MEDIA_COVER_ADAPTIVE_WIDTH -> settings.copy(mediaCoverAdaptiveWidth = value)
+        LOCKSCREEN_LYRICS_WHITELIST -> settings.copy(lockscreenLyricsWhitelist = value)
         else -> settings
     }
 
@@ -67,6 +71,9 @@ internal object HookFeatureConfig {
         settings.copy(mediaCoverMode = value)
 
     fun isHookEnabled(id: String, settings: Settings): Boolean {
+        if (id.startsWith("systemui:lockscreen-lyrics-whitelist:")) {
+            return settings.lockscreenLyricsWhitelist
+        }
         if (!settings.master) return false
         if (id in swipeProtectionHookIds && !settings.swipe) return false
         return true

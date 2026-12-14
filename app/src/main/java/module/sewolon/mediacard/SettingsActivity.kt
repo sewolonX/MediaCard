@@ -448,6 +448,14 @@ private fun SettingsPage(
                     },
                     onChange = onNativeMediaControlsChange,
                 )
+                SettingsToggle(
+                    titleId = R.string.settings_lockscreen_lyrics_whitelist,
+                    summaryId = R.string.settings_lockscreen_lyrics_whitelist_summary,
+                    checked = settings.lockscreenLyricsWhitelist,
+                    enabled = hookSettingsEnabled,
+                    switchAnimationKey = hookSettingsEnabled,
+                    onChange = { onSettingChange(HookFeatureConfig.LOCKSCREEN_LYRICS_WHITELIST, it) },
+                )
             }
         }
         item {

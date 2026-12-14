@@ -129,8 +129,8 @@ internal object SystemUiMediaHooks {
     private const val PLUGIN_PACKAGE = "com.oplus.systemui.plugins"
 
     fun install(loader: ClassLoader, onPluginClassLoader: (ClassLoader) -> Unit) {
+        LockscreenLyricsWhitelistHook.install(loader)
         MusicLiveAlertHostHook.install(loader)
-        MusicLockScreenCoverHook.install(loader)
         MusicSeedlingPlayback.install(loader)
         MusicSeedlingServiceHook.install(loader)
         MusicMediaCreationHook.install(loader)

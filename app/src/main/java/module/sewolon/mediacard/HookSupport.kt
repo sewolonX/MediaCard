@@ -52,6 +52,7 @@ internal object HookRuntime {
                         HookFeatureConfig.LOGS,
                         HookFeatureConfig.MEDIA_COVER_MODE,
                         HookFeatureConfig.MEDIA_COVER_ADAPTIVE_WIDTH,
+                        HookFeatureConfig.LOCKSCREEN_LYRICS_WHITELIST,
                     )
                 ) {
                     val updated = HookFeatureConfig.read(changed)
