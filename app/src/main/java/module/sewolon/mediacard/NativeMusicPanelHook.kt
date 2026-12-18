@@ -24,10 +24,15 @@ internal object NativeMusicPanelHook {
     private var branchFadeStart = 0L
     private var restoreAnimator: ValueAnimator? = null
     private var openingCover: WeakReference<View>? = null
+    private var notificationTransition: NotificationMediaTransition? = null
+    private var transitionController: Any? = null
 
     fun managerForHotReload(): Any? = separateQsManager
 
-    fun prepareForHotReload() = restoreBackgroundBranch()
+    fun prepareForHotReload() {
+        restoreBackgroundBranch()
+        cleanupTransition()
+    }
 
     fun restoreManager(manager: Any?) {
         if (manager?.javaClass?.name == SEPARATE_QS_MANAGER) separateQsManager = manager
@@ -58,6 +63,101 @@ internal object NativeMusicPanelHook {
                     result
                 })
             val dialogType = Reflect.findClass("com.oplus.systemui.qs.media.OplusQsMediaDialogController", loader)
+            val providerType = Reflect.findClass("com.android.systemui.animation.MediaViewProvider", loader)
+            val panelAnimatorType = Reflect.findClass("com.android.systemui.animation.OplusMediaPanelAnimator", loader)
+            val ghostControllerType = Reflect.findClass(
+                "com.android.systemui.animation.GhostedViewTransitionAnimatorController", loader,
+            )
+            ghostControllerType.declaredConstructors.filter { it.parameterCount == 11 }.forEach { constructor ->
+                val defaultArgs = constructor.parameterTypes.last() == Int::class.javaPrimitiveType
+                val hookId = "systemui:phone-style-notification-close-radius:" +
+                    if (defaultArgs) "default" else "primary"
+                HookRuntime.hook(hookId, constructor,
+                    XposedInterface.Hooker { chain ->
+                        val result = chain.proceed()
+                        runCatching {
+                            val cover = chain.args.getOrNull(0) as? View ?: return@runCatching
+                            val transition = NotificationMediaTransition.fromCover(cover)
+                                ?: return@runCatching
+                            val controller = chain.thisObject ?: return@runCatching
+                            val field = ghostControllerType.getDeclaredField("cornerRadius")
+                            field.isAccessible = true
+                            if (field.get(controller) == null) {
+                                field.set(controller, transition.coverCornerRadius())
+                            }
+                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot set PhoneStyle transition corner radius" } }
+                        result
+                    })
+            }
+            val getGhost = runCatching {
+                Class.forName("android.view.GhostView").getDeclaredMethod(
+                    "getGhost", View::class.java,
+                ).apply { isAccessible = true }
+            }.getOrNull()
+            panelAnimatorType.declaredMethods.filter {
+                it.name == "doViewAnimation" && it.parameterCount == 5
+            }.forEach { method ->
+                HookRuntime.hook("systemui:phone-style-notification-cover-duplicate", method,
+                    XposedInterface.Hooker { chain ->
+                        val result = chain.proceed()
+                        runCatching {
+                            val animator = chain.thisObject ?: return@runCatching
+                            if (notificationTransition == null ||
+                                Reflect.field(animator, "isLaunching") != false ||
+                                chain.args.getOrNull(0) != "TYPE_COVER_IMG" ||
+                                chain.args.getOrNull(4) != false
+                            ) return@runCatching
+                            val cover = chain.args.getOrNull(1) as? View ?: return@runCatching
+                            if (cover !== Reflect.field(animator, "simpleCoverImg")) return@runCatching
+                            val ghost = getGhost?.invoke(null, cover) as? View ?: return@runCatching
+                            ghost.alpha = 0f
+                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot hide enlarged source-cover ghost" } }
+                        result
+                    })
+            }
+            panelAnimatorType.declaredConstructors.filter { it.parameterCount == 2 }.forEach { constructor ->
+                HookRuntime.hook("systemui:phone-style-notification-ghost-root", constructor,
+                    XposedInterface.Hooker { chain ->
+                        val result = chain.proceed()
+                        runCatching {
+                            val transition = NotificationMediaTransition.fromProxy(chain.args.getOrNull(0))
+                                ?: return@runCatching
+                            val root = transition.root() ?: return@runCatching
+                            val field = panelAnimatorType.getDeclaredField("mediaSimpleViewRootContainer")
+                            field.isAccessible = true
+                            field.set(chain.thisObject, root)
+                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot set notification media ghost root" } }
+                        result
+                    })
+            }
+            dialogType.declaredMethods.filter {
+                it.name in setOf("createStartController", "createEndController") && it.parameterCount == 3
+            }.forEach { method ->
+                HookRuntime.hook("systemui:phone-style-notification-elements:${method.name}", method,
+                    XposedInterface.Hooker { chain ->
+                        val transition = notificationTransition
+                        if (transition != null) runCatching {
+                            val pair = chain.args.getOrNull(0) ?: return@runCatching
+                            if (Reflect.call(pair, "getFirst") === transition.anchor()) {
+                                chain.args[0] = Pair(transition.anchor(), transition.cornerRadius())
+                            }
+                        }
+                        val result = chain.proceed()
+                        if (chain.thisObject === openedController && result != null &&
+                            result.javaClass.name == "com.oplusos.systemui.animation.MediaDialogLaunchAnimatorController"
+                        ) runCatching {
+                            val active = notificationTransition ?: return@runCatching
+                            val detail = Reflect.field(result, "mediaDetail")
+                            val field = result.javaClass.getDeclaredField("mediaSimple")
+                            field.isAccessible = true
+                            if (field.get(result) == null && detail != null) {
+                                field.set(result, active.proxy(providerType, detail))
+                                HookRuntime.runtimeInfo { "Notification media views connected to OEM PhoneStyle transition" }
+                            }
+                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot connect notification media transition" } }
+                        result
+                    })
+            }
             val animationStart = dialogType.getDeclaredMethod(
                 "onAnimationStart", Boolean::class.javaPrimitiveType,
             )
@@ -80,6 +180,9 @@ internal object NativeMusicPanelHook {
                     if (chain.thisObject === openedController && chain.args.getOrNull(0) == true &&
                         chain.args.getOrNull(1) == false
                     ) hideBackgroundBranch()
+                    if (chain.thisObject === transitionController && chain.args.getOrNull(0) == false) {
+                        cleanupTransition()
+                    }
                     HookRuntime.runtimeInfo {
                         "PhoneStyle animation ended: launching=${chain.args.getOrNull(0)}, " +
                             "cancelled=${chain.args.getOrNull(1)}, tracked=${chain.thisObject === openedController}"
@@ -92,6 +195,7 @@ internal object NativeMusicPanelHook {
                     val result = chain.proceed()
                     HookRuntime.runtimeInfo { "PhoneStyle dismissed: tracked=${chain.thisObject === openedController}" }
                     if (chain.thisObject === openedController) restoreBackgroundBranch()
+                    if (chain.thisObject === transitionController) cleanupTransition()
                     result
                 })
             val destroy = dialogType.getDeclaredMethod("destroy", Boolean::class.javaPrimitiveType)
@@ -155,16 +259,20 @@ internal object NativeMusicPanelHook {
                 ?: error("OEM PhoneStyle dialog controller was unavailable")
 
             restoreBackgroundBranch()
+            cleanupTransition()
             openedController = dialogController
+            transitionController = dialogController
             openingCover = WeakReference(albumArtView)
+            notificationTransition = NotificationMediaTransition.fromCover(albumArtView)
 
             // showPrompt stores this view as the launch-animation anchor, then asks the native
             // dialog interactor to show the full PhoneStyle media player. It does not require a
             // media tile or an attached Quick Settings media panel view.
-            Reflect.call(dialogController, "showPrompt", albumArtView)
+            Reflect.call(dialogController, "showPrompt", notificationTransition?.anchor() ?: albumArtView)
             HookRuntime.runtimeInfo { "Requested native PhoneStyle media dialog directly from album art" }
             true
         }.onFailure {
+            cleanupTransition()
             HookRuntime.runtimeWarn(it) { "Cannot open native PhoneStyle media dialog directly" }
         }.getOrDefault(false)
     }
@@ -244,6 +352,12 @@ internal object NativeMusicPanelHook {
             ?.removeOnPreDrawListener(listener)
     }
 
+    private fun cleanupTransition() {
+        notificationTransition?.removeAnchor()
+        notificationTransition = null
+        transitionController = null
+    }
+
     private fun captureManager(manager: Any) {
         separateQsManager = manager
         if (HookRuntime.isLogsEnabled()) {
@@ -268,4 +382,5 @@ internal object NativeMusicPanelHook {
         HookRuntime.runtimeWarn { "Native PhoneStyle media dialog unavailable: $reason" }
         return false
     }
+
 }
