@@ -27,6 +27,7 @@ class MediaCardModule : XposedModule() {
     }
 
     override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
+        NativeMusicPanelHook.prepareForHotReload()
         val packageName = targetPackageName
         val classLoader = targetClassLoader
         if (packageName != null && classLoader != null) {
@@ -37,7 +38,11 @@ class MediaCardModule : XposedModule() {
                 MusicPluginHooks.prepareForHotReload(),
                 MediaCoverAppearanceHook.snapshotBackgroundClickTargetsForHotReload(),
             )
-            val managerAndTargets = Pair.create(NativeMusicPanelHook.managerForHotReload(), reloadTargets)
+            val managerAndPlayback = Pair.create(
+                NativeMusicPanelHook.managerForHotReload(),
+                MusicSeedlingPlayback.instancesForHotReload(),
+            )
+            val managerAndTargets = Pair.create(managerAndPlayback, reloadTargets)
             param.setSavedInstanceState(
                 Pair.create(targetAndPlugin, managerAndTargets),
             )
@@ -82,11 +87,19 @@ class MediaCardModule : XposedModule() {
         val classLoader = target.second as? ClassLoader ?: return
         val managerAndTargets = saved.second as? Pair<*, *>
         val reloadTargets = managerAndTargets?.second as? Pair<*, *>
-        val savedManager = if (reloadTargets != null) managerAndTargets?.first else saved.second
+        val managerAndPlayback = managerAndTargets?.first as? Pair<*, *>
+        val savedManager = if (managerAndPlayback != null) {
+            managerAndPlayback.first
+        } else if (reloadTargets != null) {
+            managerAndTargets.first
+        } else {
+            saved.second
+        }
         pluginClassLoader = (targetAndPlugin?.second ?: saved.second) as? ClassLoader
         if (targetAndPlugin != null) NativeMusicPanelHook.restoreManager(savedManager)
         installForTarget(packageName, classLoader)
         if (packageName == SYSTEM_UI) {
+            (managerAndPlayback?.second as? Pair<*, *>)?.let(MusicSeedlingPlayback::restoreInstancesAfterHotReload)
             pluginClassLoader?.let(MusicPluginHooks::install)
             val albumArtViews = (reloadTargets?.first as? List<*>)
                 ?.mapNotNull { it as? android.view.View }

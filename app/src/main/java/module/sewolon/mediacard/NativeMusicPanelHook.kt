@@ -1,9 +1,14 @@
 package module.sewolon.mediacard
 
 import android.content.Context
+import android.animation.ValueAnimator
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
+import android.view.ViewTreeObserver
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Modifier
+import java.lang.ref.WeakReference
 
 /** Opens the OEM PhoneStyle media dialog directly from a SystemUI media-card cover. */
 internal object NativeMusicPanelHook {
@@ -12,8 +17,17 @@ internal object NativeMusicPanelHook {
 
     @Volatile private var separateQsManager: Any? = null
     @Volatile private var managerType: Class<*>? = null
+    @Volatile private var openedController: Any? = null
+    private var hiddenBackgroundBranch: WeakReference<View>? = null
+    private var originalBranchAlpha = 1f
+    private var branchFadeListener: ViewTreeObserver.OnPreDrawListener? = null
+    private var branchFadeStart = 0L
+    private var restoreAnimator: ValueAnimator? = null
+    private var openingCover: WeakReference<View>? = null
 
     fun managerForHotReload(): Any? = separateQsManager
+
+    fun prepareForHotReload() = restoreBackgroundBranch()
 
     fun restoreManager(manager: Any?) {
         if (manager?.javaClass?.name == SEPARATE_QS_MANAGER) separateQsManager = manager
@@ -43,6 +57,85 @@ internal object NativeMusicPanelHook {
                     chain.thisObject?.let(::captureManager)
                     result
                 })
+            val dialogType = Reflect.findClass("com.oplus.systemui.qs.media.OplusQsMediaDialogController", loader)
+            val animationStart = dialogType.getDeclaredMethod(
+                "onAnimationStart", Boolean::class.javaPrimitiveType,
+            )
+            HookRuntime.hook("systemui:phone-style-hide-source-at-animation-start", animationStart,
+                XposedInterface.Hooker { chain ->
+                    if (chain.thisObject === openedController) {
+                        val launching = chain.args.getOrNull(0) == true
+                        HookRuntime.runtimeInfo { "PhoneStyle animation started: launching=$launching" }
+                        if (launching) hideBackgroundBranch(animate = true)
+                        else restoreBackgroundBranch(animate = true)
+                    }
+                    chain.proceed()
+                })
+            val animationEnd = dialogType.getDeclaredMethod(
+                "onAnimationEnd", Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+            )
+            HookRuntime.hook("systemui:phone-style-hide-source-after-open", animationEnd,
+                XposedInterface.Hooker { chain ->
+                    val result = chain.proceed()
+                    if (chain.thisObject === openedController && chain.args.getOrNull(0) == true &&
+                        chain.args.getOrNull(1) == false
+                    ) hideBackgroundBranch()
+                    HookRuntime.runtimeInfo {
+                        "PhoneStyle animation ended: launching=${chain.args.getOrNull(0)}, " +
+                            "cancelled=${chain.args.getOrNull(1)}, tracked=${chain.thisObject === openedController}"
+                    }
+                    result
+                })
+            val dismiss = dialogType.getDeclaredMethod("onDismiss")
+            HookRuntime.hook("systemui:phone-style-restore-source-on-dismiss", dismiss,
+                XposedInterface.Hooker { chain ->
+                    val result = chain.proceed()
+                    HookRuntime.runtimeInfo { "PhoneStyle dismissed: tracked=${chain.thisObject === openedController}" }
+                    if (chain.thisObject === openedController) restoreBackgroundBranch()
+                    result
+                })
+            val destroy = dialogType.getDeclaredMethod("destroy", Boolean::class.javaPrimitiveType)
+            HookRuntime.hook("systemui:phone-style-destroy-diagnostics", destroy,
+                XposedInterface.Hooker { chain ->
+                    HookRuntime.runtimeInfo {
+                        "PhoneStyle destroy requested: tracked=${chain.thisObject === openedController}, " +
+                            "argument=${chain.args.getOrNull(0)}, caller=" +
+                            Throwable().stackTrace.drop(2).take(7).joinToString(" <- ") {
+                                "${it.className.substringAfterLast('.')}.${it.methodName}"
+                            }
+                    }
+                    chain.proceed()
+                })
+            val interactorType = Reflect.findClass(
+                "com.oplusos.systemui.viewdialog.domain.SysUIViewDialogInteractor", loader,
+            )
+            listOf(
+                interactorType.getDeclaredMethod("dismissDialog", String::class.java),
+                interactorType.getDeclaredMethod("cancelDetailAnimation"),
+            ).forEach { method ->
+                HookRuntime.hook("systemui:phone-style-${method.name}-diagnostics", method,
+                    XposedInterface.Hooker { chain ->
+                        if (method.name == "dismissDialog" && openedController != null &&
+                            chain.args.getOrNull(0) in listOf("instant", "middle") &&
+                            Throwable().stackTrace.any {
+                                it.className.contains("qsClosingCallBack") &&
+                                    it.methodName in listOf("onClosingBegin", "onClosingEnd")
+                            }
+                        ) {
+                            HookRuntime.runtimeInfo {
+                                "Ignored stale QS closing callback while Notification Center PhoneStyle is open"
+                            }
+                            return@Hooker null
+                        }
+                        if (openedController != null) HookRuntime.runtimeInfo {
+                            "PhoneStyle interactor ${method.name}: argument=${chain.args.getOrNull(0)}, caller=" +
+                                Throwable().stackTrace.drop(2).take(7).joinToString(" <- ") {
+                                    "${it.className.substringAfterLast('.')}.${it.methodName}"
+                                }
+                        }
+                        chain.proceed()
+                    })
+            }
             HookRuntime.installInfo("Native PhoneStyle media dialog direct hook installed")
         }.onFailure {
             HookRuntime.installWarn("Native PhoneStyle media dialog hook unavailable", it)
@@ -61,6 +154,10 @@ internal object NativeMusicPanelHook {
             val dialogController = Reflect.field(factory, "qsMediaDialogController")
                 ?: error("OEM PhoneStyle dialog controller was unavailable")
 
+            restoreBackgroundBranch()
+            openedController = dialogController
+            openingCover = WeakReference(albumArtView)
+
             // showPrompt stores this view as the launch-animation anchor, then asks the native
             // dialog interactor to show the full PhoneStyle media player. It does not require a
             // media tile or an attached Quick Settings media panel view.
@@ -70,6 +167,81 @@ internal object NativeMusicPanelHook {
         }.onFailure {
             HookRuntime.runtimeWarn(it) { "Cannot open native PhoneStyle media dialog directly" }
         }.getOrDefault(false)
+    }
+
+    private fun hideBackgroundBranch(animate: Boolean = false) {
+        val controller = openedController ?: return
+        val cover = openingCover?.get() ?: return
+        val dialog = runCatching { Reflect.field(controller, "mDialog") as? View }.getOrNull() ?: return
+        if (!cover.isAttachedToWindow || !dialog.isAttachedToWindow) return
+        fun path(view: View): List<View> = generateSequence(view) { it.parent as? View }.toList().asReversed()
+        val sourcePath = path(cover)
+        val dialogPath = path(dialog)
+        val commonLength = sourcePath.zip(dialogPath).takeWhile { (a, b) -> a === b }.size
+        // Hiding the shared root also hides PhoneStyle and its native blur. Only hide the
+        // source branch when the dialog lives in a different child of that same root.
+        if (commonLength == 0 || commonLength >= sourcePath.size || commonLength >= dialogPath.size) return
+        val sourceBranch = sourcePath[commonLength]
+        if (sourceBranch === dialogPath[commonLength]) return
+        if (hiddenBackgroundBranch?.get() !== sourceBranch) {
+            removeBranchFadeListener()
+            originalBranchAlpha = sourceBranch.alpha
+            hiddenBackgroundBranch = WeakReference(sourceBranch)
+        }
+        if (animate && branchFadeListener == null) {
+            branchFadeStart = SystemClock.uptimeMillis()
+            val listener = ViewTreeObserver.OnPreDrawListener {
+                if (hiddenBackgroundBranch?.get() === sourceBranch) {
+                    val fraction = ((SystemClock.uptimeMillis() - branchFadeStart) / 180f).coerceIn(0f, 1f)
+                    sourceBranch.alpha = originalBranchAlpha * (1f - fraction)
+                }
+                true
+            }
+            branchFadeListener = listener
+            sourceBranch.viewTreeObserver.addOnPreDrawListener(listener)
+            sourceBranch.invalidate()
+            return
+        }
+        if (animate && branchFadeListener != null) return
+        if (sourceBranch.alpha != 0f) {
+            sourceBranch.alpha = 0f
+            HookRuntime.runtimeInfo {
+                "PhoneStyle hid source branch: ${sourceBranch.javaClass.simpleName}, " +
+                    "common=${sourcePath[commonLength - 1].javaClass.simpleName}"
+            }
+        }
+    }
+
+    private fun restoreBackgroundBranch(animate: Boolean = false) {
+        removeBranchFadeListener()
+        restoreAnimator?.cancel()
+        restoreAnimator = null
+        val branch = hiddenBackgroundBranch?.get()
+        val alpha = originalBranchAlpha
+        hiddenBackgroundBranch = null
+        openingCover = null
+        openedController = null
+        if (branch != null) {
+            val restore = {
+                if (animate && branch.isAttachedToWindow) {
+                    branch.alpha = 0f
+                    restoreAnimator = ValueAnimator.ofFloat(0f, alpha).apply {
+                        duration = 180L
+                        addUpdateListener { branch.alpha = it.animatedValue as Float }
+                        start()
+                    }
+                } else branch.alpha = alpha
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) restore()
+            else branch.post(restore)
+        }
+    }
+
+    private fun removeBranchFadeListener() {
+        val listener = branchFadeListener ?: return
+        branchFadeListener = null
+        hiddenBackgroundBranch?.get()?.viewTreeObserver?.takeIf { it.isAlive }
+            ?.removeOnPreDrawListener(listener)
     }
 
     private fun captureManager(manager: Any) {
