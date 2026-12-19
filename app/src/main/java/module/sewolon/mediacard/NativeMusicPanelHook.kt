@@ -2,6 +2,7 @@ package module.sewolon.mediacard
 
 import android.content.Context
 import android.animation.ValueAnimator
+import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
@@ -23,9 +24,68 @@ internal object NativeMusicPanelHook {
     private var branchFadeListener: ViewTreeObserver.OnPreDrawListener? = null
     private var branchFadeStart = 0L
     private var restoreAnimator: ValueAnimator? = null
+    // Collapse: the source card is cross-faded by animation progress instead of by wall-clock time.
+    private var closingBranch: WeakReference<View>? = null
+    private var closingBranchAlpha = 1f
+    private var closeProgressDriven = false
     private var openingCover: WeakReference<View>? = null
     private var notificationTransition: NotificationMediaTransition? = null
     private var transitionController: Any? = null
+    private var notificationMediaController: Any? = null
+    private var detailCoverStartBounds: Rect? = null
+    private val panelAnimationFraction = ThreadLocal<Float?>()
+
+    // 1 = expanded PhoneStyle, 0 = collapsed notification card.
+    private fun expandedPanelAlpha(openness: Float): Float =
+        ((openness - 0.01f) / 0.20f).coerceIn(0f, 1f)
+
+    // Collapse only: panel is opaque at CLOSE_PANEL_FADE_START and fully transparent at
+    // CLOSE_PANEL_FADE_END. Raise END to make the panel vanish earlier.
+    private const val CLOSE_PANEL_FADE_START = 0.21f
+    private const val CLOSE_PANEL_FADE_END = 0.06f
+
+    private fun closingPanelAlpha(openness: Float): Float =
+        ((openness - CLOSE_PANEL_FADE_END) /
+            (CLOSE_PANEL_FADE_START - CLOSE_PANEL_FADE_END)).coerceIn(0f, 1f)
+
+    private fun smoothStep(t: Float): Float {
+        val c = t.coerceIn(0f, 1f)
+        return c * c * (3f - 2f * c)
+    }
+
+    // Small cover fade-in: alpha 0 at openness START, alpha 1 at openness END.
+    // Cubic ease-in: almost invisible at first, then accelerates, so the cover emerges
+    // instead of popping in.
+    private const val SMALL_COVER_FADE_START = 0.20f
+    private const val SMALL_COVER_FADE_END = 0f
+
+    private fun smallCoverAlpha(openness: Float): Float {
+        val t = ((SMALL_COVER_FADE_START - openness) /
+            (SMALL_COVER_FADE_START - SMALL_COVER_FADE_END)).coerceIn(0f, 1f)
+        return t * t * t
+    }
+
+    // Big cover cross-fades out exactly as the small cover fades in.
+    private fun detailCoverCloseAlpha(openness: Float): Float = 1f - smallCoverAlpha(openness)
+
+    // Source card fades in as the expanded panel fades out (complementary, no double titles).
+    private fun sourceCardAlpha(openness: Float): Float = 1f - closingPanelAlpha(openness)
+
+    private fun driveClosingBranch(openness: Float) {
+        val branch = closingBranch?.get() ?: return
+        closeProgressDriven = true
+        branch.alpha = closingBranchAlpha * sourceCardAlpha(openness)
+    }
+
+    private fun finishClosingBranch() {
+        val branch = closingBranch?.get()
+        closingBranch = null
+        closeProgressDriven = false
+        if (branch == null) return
+        val alpha = closingBranchAlpha
+        if (Looper.myLooper() == Looper.getMainLooper()) branch.alpha = alpha
+        else branch.post { branch.alpha = alpha }
+    }
 
     fun managerForHotReload(): Any? = separateQsManager
 
@@ -65,6 +125,33 @@ internal object NativeMusicPanelHook {
             val dialogType = Reflect.findClass("com.oplus.systemui.qs.media.OplusQsMediaDialogController", loader)
             val providerType = Reflect.findClass("com.android.systemui.animation.MediaViewProvider", loader)
             val panelAnimatorType = Reflect.findClass("com.android.systemui.animation.OplusMediaPanelAnimator", loader)
+            val mediaLaunchType = Reflect.findClass(
+                "com.oplusos.systemui.animation.MediaDialogLaunchAnimatorController", loader)
+            mediaLaunchType.declaredMethods.filter {
+                it.name == "onTransitionAnimationProgress" && it.parameterCount == 3
+            }.forEach { method ->
+                HookRuntime.hook("systemui:phone-style-notification-panel-alpha", method,
+                    XposedInterface.Hooker { chain ->
+                        if (chain.thisObject === notificationMediaController &&
+                            notificationTransition != null
+                        ) runCatching {
+                            val state = chain.args.getOrNull(0) ?: return@runCatching
+                            val progress = (chain.args.getOrNull(1) as? Number)?.toFloat()
+                                ?.coerceIn(0f, 1f) ?: return@runCatching
+                            val launching = Reflect.field(chain.thisObject!!, "isLaunching") == true
+                            val openness = if (launching) progress else 1f - progress
+                            Reflect.call(state, "setAlpha",
+                                if (launching) expandedPanelAlpha(openness) else closingPanelAlpha(openness))
+                            if (!launching) driveClosingBranch(openness)
+                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot set PhoneStyle panel alpha" } }
+                        chain.proceed()
+                    })
+            }
+            val getGhost = runCatching {
+                Class.forName("android.view.GhostView").getDeclaredMethod(
+                    "getGhost", View::class.java,
+                ).apply { isAccessible = true }
+            }.getOrNull()
             val ghostControllerType = Reflect.findClass(
                 "com.android.systemui.animation.GhostedViewTransitionAnimatorController", loader,
             )
@@ -89,29 +176,67 @@ internal object NativeMusicPanelHook {
                         result
                     })
             }
-            val getGhost = runCatching {
-                Class.forName("android.view.GhostView").getDeclaredMethod(
-                    "getGhost", View::class.java,
-                ).apply { isAccessible = true }
-            }.getOrNull()
+            panelAnimatorType.declaredMethods.filter {
+                it.name == "doAnimation" && it.parameterCount == 5
+            }.forEach { method ->
+                HookRuntime.hook("systemui:phone-style-notification-cover-source", method,
+                    XposedInterface.Hooker { chain ->
+                        runCatching {
+                            val animator = chain.thisObject ?: return@runCatching
+                            if (notificationTransition == null) return@runCatching
+                            val launching = Reflect.field(animator, "isLaunching") == true
+                            if (chain.args.getOrNull(0) == "TYPE_COVER_IMG") {
+                                val progress = (chain.args.getOrNull(3) as? Number)?.toFloat()
+                                    ?.coerceIn(0f, 1f) ?: return@runCatching
+                                panelAnimationFraction.set(if (launching) progress else 1f - progress)
+                            }
+                            if (launching || chain.args.getOrNull(0) != "TYPE_COVER_IMG")
+                                return@runCatching
+                            val simpleInfo = chain.args.getOrNull(1) ?: return@runCatching
+                            if (Reflect.call(simpleInfo, "getView") !==
+                                Reflect.field(animator, "simpleCoverImg")) return@runCatching
+                            val detailInfo = chain.args.getOrNull(2) ?: return@runCatching
+                            val bounds = detailCoverStartBounds
+                                ?: return@runCatching
+                            val state = Reflect.call(detailInfo, "getLocValue") ?: return@runCatching
+                            Reflect.call(state, "setLeft", bounds.left)
+                            Reflect.call(state, "setTop", bounds.top)
+                            Reflect.call(state, "setRight", bounds.right)
+                            Reflect.call(state, "setBottom", bounds.bottom)
+                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot align PhoneStyle cover transition start" } }
+                        try { chain.proceed() } finally { panelAnimationFraction.remove() }
+                    })
+            }
             panelAnimatorType.declaredMethods.filter {
                 it.name == "doViewAnimation" && it.parameterCount == 5
             }.forEach { method ->
-                HookRuntime.hook("systemui:phone-style-notification-cover-duplicate", method,
+                HookRuntime.hook("systemui:phone-style-notification-panel-fade", method,
                     XposedInterface.Hooker { chain ->
                         val result = chain.proceed()
-                        runCatching {
-                            val animator = chain.thisObject ?: return@runCatching
-                            if (notificationTransition == null ||
-                                Reflect.field(animator, "isLaunching") != false ||
-                                chain.args.getOrNull(0) != "TYPE_COVER_IMG" ||
-                                chain.args.getOrNull(4) != false
-                            ) return@runCatching
-                            val cover = chain.args.getOrNull(1) as? View ?: return@runCatching
-                            if (cover !== Reflect.field(animator, "simpleCoverImg")) return@runCatching
-                            val ghost = getGhost?.invoke(null, cover) as? View ?: return@runCatching
-                            ghost.alpha = 0f
-                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot hide enlarged source-cover ghost" } }
+                        if (notificationTransition != null) runCatching {
+                            val view = chain.args.getOrNull(1) as? View ?: return@runCatching
+                            val openness = panelAnimationFraction.get() ?: return@runCatching
+                            val alpha = when {
+                                chain.args.getOrNull(0) == "TYPE_COVER_IMG" &&
+                                    chain.args.getOrNull(4) == false &&
+                                    view === chain.thisObject?.let { Reflect.field(it, "simpleCoverImg") } ->
+                                    smallCoverAlpha(openness)
+                                chain.args.getOrNull(0) == "TYPE_COVER_IMG" &&
+                                    chain.args.getOrNull(4) == true &&
+                                    view === chain.thisObject?.let { Reflect.field(it, "detailCoverImg") } -> {
+                                    val closing = chain.thisObject
+                                        ?.let { Reflect.field(it, "isLaunching") } != true
+                                    if (closing) detailCoverCloseAlpha(openness)
+                                    else {
+                                        val controller = notificationMediaController ?: return@runCatching
+                                        (Reflect.field(controller, "targetView") as? View)?.alpha
+                                            ?: return@runCatching
+                                    }
+                                }
+                                else -> return@runCatching
+                            }
+                            (getGhost?.invoke(null, view) as? View)?.alpha = alpha
+                        }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot fade PhoneStyle transition layer" } }
                         result
                     })
             }
@@ -147,6 +272,13 @@ internal object NativeMusicPanelHook {
                             result.javaClass.name == "com.oplusos.systemui.animation.MediaDialogLaunchAnimatorController"
                         ) runCatching {
                             val active = notificationTransition ?: return@runCatching
+                            notificationMediaController = result
+                            // This module's notification-card path needs the panel root to use
+                            // the transition state's alpha instead of forcing alpha back to 1.
+                            result.javaClass.getDeclaredField("needUseAlpha").apply {
+                                isAccessible = true
+                                setBoolean(result, true)
+                            }
                             val detail = Reflect.field(result, "mediaDetail")
                             val field = result.javaClass.getDeclaredField("mediaSimple")
                             field.isAccessible = true
@@ -177,6 +309,16 @@ internal object NativeMusicPanelHook {
             HookRuntime.hook("systemui:phone-style-hide-source-after-open", animationEnd,
                 XposedInterface.Hooker { chain ->
                     val result = chain.proceed()
+                    if (chain.thisObject === openedController && chain.args.getOrNull(0) == true &&
+                        chain.args.getOrNull(1) == false
+                    ) runCatching {
+                        val dialog = Reflect.field(chain.thisObject!!, "mDialog") as? View
+                            ?: return@runCatching
+                        detailCoverStartBounds = findDetailCoverBounds(dialog)
+                        HookRuntime.runtimeInfo {
+                            "PhoneStyle cover close start: ${detailCoverStartBounds ?: "unavailable"}"
+                        }
+                    }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot capture PhoneStyle cover bounds" } }
                     if (chain.thisObject === openedController && chain.args.getOrNull(0) == true &&
                         chain.args.getOrNull(1) == false
                     ) hideBackgroundBranch()
@@ -321,6 +463,7 @@ internal object NativeMusicPanelHook {
     }
 
     private fun restoreBackgroundBranch(animate: Boolean = false) {
+        finishClosingBranch()
         removeBranchFadeListener()
         restoreAnimator?.cancel()
         restoreAnimator = null
@@ -333,9 +476,15 @@ internal object NativeMusicPanelHook {
             val restore = {
                 if (animate && branch.isAttachedToWindow) {
                     branch.alpha = 0f
+                    closingBranch = WeakReference(branch)
+                    closingBranchAlpha = alpha
+                    closeProgressDriven = false
+                    // Fallback only: if no progress callback ever arrives, fade by time as before.
                     restoreAnimator = ValueAnimator.ofFloat(0f, alpha).apply {
                         duration = 180L
-                        addUpdateListener { branch.alpha = it.animatedValue as Float }
+                        addUpdateListener {
+                            if (!closeProgressDriven) branch.alpha = it.animatedValue as Float
+                        }
                         start()
                     }
                 } else branch.alpha = alpha
@@ -353,9 +502,29 @@ internal object NativeMusicPanelHook {
     }
 
     private fun cleanupTransition() {
+        finishClosingBranch()
         notificationTransition?.removeAnchor()
         notificationTransition = null
         transitionController = null
+        notificationMediaController = null
+        detailCoverStartBounds = null
+        panelAnimationFraction.remove()
+    }
+
+    private fun findDetailCoverBounds(detailView: View): Rect? {
+        val root = detailView.rootView
+        val resources = detailView.resources
+        val layoutId = resources.getIdentifier(
+            "oplus_media_panel_container_photo_layout", "id", "com.android.systemui")
+        val photoId = resources.getIdentifier(
+            "oplus_media_panel_container_photo", "id", "com.android.systemui")
+        if (layoutId == 0 || photoId == 0) return null
+        val layout = root.findViewById<View>(layoutId) ?: return null
+        val photo = layout.findViewById<View>(photoId) ?: return null
+        if (!photo.isAttachedToWindow || photo.width <= 0 || photo.height <= 0) return null
+        val location = IntArray(2)
+        photo.getLocationOnScreen(location)
+        return Rect(location[0], location[1], location[0] + photo.width, location[1] + photo.height)
     }
 
     private fun captureManager(manager: Any) {
