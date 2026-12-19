@@ -40,8 +40,8 @@ internal object NativeMusicPanelHook {
 
     // Collapse only: panel is opaque at CLOSE_PANEL_FADE_START and fully transparent at
     // CLOSE_PANEL_FADE_END. Raise END to make the panel vanish earlier.
-    private const val CLOSE_PANEL_FADE_START = 0.21f
-    private const val CLOSE_PANEL_FADE_END = 0.10f
+    private const val CLOSE_PANEL_FADE_START = 0.30f
+    private const val CLOSE_PANEL_FADE_END = 0f
 
     private fun closingPanelAlpha(openness: Float): Float =
         ((openness - CLOSE_PANEL_FADE_END) /
@@ -55,27 +55,16 @@ internal object NativeMusicPanelHook {
     // Small cover fade-in: alpha 0 at openness START, alpha 1 at openness END.
     // Cubic ease-in: almost invisible at first, then accelerates, so the cover emerges
     // instead of popping in.
-    private const val SMALL_COVER_FADE_START = 0.18f
-    private const val SMALL_COVER_FADE_END = 0.02f
+    private const val SMALL_COVER_FADE_START = 0.02f
+    private const val SMALL_COVER_FADE_END = 0f
 
     private fun smallCoverAlpha(openness: Float): Float {
         val t = ((SMALL_COVER_FADE_START - openness) /
             (SMALL_COVER_FADE_START - SMALL_COVER_FADE_END)).coerceIn(0f, 1f)
-        return t * t * t * t
+        return t
     }
 
-    private const val DETAIL_FLOOR_ALPHA = 0.15f
-
-    private fun detailCoverCloseAlpha(openness: Float): Float {
-        val s = smallCoverAlpha(openness)
-            if (openness >= SMALL_COVER_FADE_END) {
-            val s2 = s * s
-            // complement, plus a floor that only shows up once the small cover is nearly opaque
-            return 1f - s + DETAIL_FLOOR_ALPHA * s2 * s2
-        }
-        // after the small cover's window
-        return DETAIL_FLOOR_ALPHA
-    }
+    private fun detailCoverCloseAlpha(openness: Float): Float = closingPanelAlpha(openness)
 
     private fun finishClosingBranch() {
         val branch = closingBranch?.get()
