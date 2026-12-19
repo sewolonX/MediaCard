@@ -24,10 +24,9 @@ internal object NativeMusicPanelHook {
     private var branchFadeListener: ViewTreeObserver.OnPreDrawListener? = null
     private var branchFadeStart = 0L
     private var restoreAnimator: ValueAnimator? = null
-    // Collapse: the source card is cross-faded by animation progress instead of by wall-clock time.
+    // Collapse: restore the notification branch as soon as the close animation starts.
     private var closingBranch: WeakReference<View>? = null
     private var closingBranchAlpha = 1f
-    private var closeProgressDriven = false
     private var openingCover: WeakReference<View>? = null
     private var notificationTransition: NotificationMediaTransition? = null
     private var transitionController: Any? = null
@@ -42,7 +41,7 @@ internal object NativeMusicPanelHook {
     // Collapse only: panel is opaque at CLOSE_PANEL_FADE_START and fully transparent at
     // CLOSE_PANEL_FADE_END. Raise END to make the panel vanish earlier.
     private const val CLOSE_PANEL_FADE_START = 0.21f
-    private const val CLOSE_PANEL_FADE_END = 0.06f
+    private const val CLOSE_PANEL_FADE_END = 0.10f
 
     private fun closingPanelAlpha(openness: Float): Float =
         ((openness - CLOSE_PANEL_FADE_END) /
@@ -56,31 +55,31 @@ internal object NativeMusicPanelHook {
     // Small cover fade-in: alpha 0 at openness START, alpha 1 at openness END.
     // Cubic ease-in: almost invisible at first, then accelerates, so the cover emerges
     // instead of popping in.
-    private const val SMALL_COVER_FADE_START = 0.20f
-    private const val SMALL_COVER_FADE_END = 0f
+    private const val SMALL_COVER_FADE_START = 0.18f
+    private const val SMALL_COVER_FADE_END = 0.02f
 
     private fun smallCoverAlpha(openness: Float): Float {
         val t = ((SMALL_COVER_FADE_START - openness) /
             (SMALL_COVER_FADE_START - SMALL_COVER_FADE_END)).coerceIn(0f, 1f)
-        return t * t * t
+        return t * t * t * t
     }
 
-    // Big cover cross-fades out exactly as the small cover fades in.
-    private fun detailCoverCloseAlpha(openness: Float): Float = 1f - smallCoverAlpha(openness)
+    private const val DETAIL_FLOOR_ALPHA = 0.15f
 
-    // Source card fades in as the expanded panel fades out (complementary, no double titles).
-    private fun sourceCardAlpha(openness: Float): Float = 1f - closingPanelAlpha(openness)
-
-    private fun driveClosingBranch(openness: Float) {
-        val branch = closingBranch?.get() ?: return
-        closeProgressDriven = true
-        branch.alpha = closingBranchAlpha * sourceCardAlpha(openness)
+    private fun detailCoverCloseAlpha(openness: Float): Float {
+        val s = smallCoverAlpha(openness)
+            if (openness >= SMALL_COVER_FADE_END) {
+            val s2 = s * s
+            // complement, plus a floor that only shows up once the small cover is nearly opaque
+            return 1f - s + DETAIL_FLOOR_ALPHA * s2 * s2
+        }
+        // after the small cover's window
+        return DETAIL_FLOOR_ALPHA
     }
 
     private fun finishClosingBranch() {
         val branch = closingBranch?.get()
         closingBranch = null
-        closeProgressDriven = false
         if (branch == null) return
         val alpha = closingBranchAlpha
         if (Looper.myLooper() == Looper.getMainLooper()) branch.alpha = alpha
@@ -142,7 +141,6 @@ internal object NativeMusicPanelHook {
                             val openness = if (launching) progress else 1f - progress
                             Reflect.call(state, "setAlpha",
                                 if (launching) expandedPanelAlpha(openness) else closingPanelAlpha(openness))
-                            if (!launching) driveClosingBranch(openness)
                         }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot set PhoneStyle panel alpha" } }
                         chain.proceed()
                     })
@@ -478,13 +476,10 @@ internal object NativeMusicPanelHook {
                     branch.alpha = 0f
                     closingBranch = WeakReference(branch)
                     closingBranchAlpha = alpha
-                    closeProgressDriven = false
-                    // Fallback only: if no progress callback ever arrives, fade by time as before.
+                    // The notification branch fades in from the start of the close animation.
                     restoreAnimator = ValueAnimator.ofFloat(0f, alpha).apply {
                         duration = 180L
-                        addUpdateListener {
-                            if (!closeProgressDriven) branch.alpha = it.animatedValue as Float
-                        }
+                        addUpdateListener { branch.alpha = it.animatedValue as Float }
                         start()
                     }
                 } else branch.alpha = alpha
