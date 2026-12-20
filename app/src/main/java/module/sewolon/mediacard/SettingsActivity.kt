@@ -325,11 +325,11 @@ private fun MediaCardApp(
 
     val updateHookSetting: (String, Boolean) -> Unit = { key, value ->
         hookSettings = HookFeatureConfig.withValue(hookSettings, key, value)
-        runCatching { prefs?.edit()?.putBoolean(key, value)?.apply() }
+        ignoreFailure { prefs?.edit()?.putBoolean(key, value)?.apply() }
     }
     val updateMediaCoverMode: (HookFeatureConfig.MediaCoverMode) -> Unit = { mode ->
         hookSettings = HookFeatureConfig.withMediaCoverMode(hookSettings, mode)
-        runCatching {
+        ignoreFailure {
             prefs?.edit()?.putString(HookFeatureConfig.MEDIA_COVER_MODE, mode.storedValue)?.apply()
         }
     }

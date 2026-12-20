@@ -29,9 +29,9 @@ import android.widget.ProgressBar
 import android.widget.RelativeLayout
 import android.widget.TextView
 import io.github.libxposed.api.XposedInterface
+import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Modifier
-import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
@@ -59,6 +59,7 @@ internal object MediaCoverAppearanceHook {
     private const val BACKGROUND_CLICK_LISTENER_CLASS =
         "module.sewolon.mediacard.MediaCoverAppearanceHook\$BackgroundClickListener"
     private val PRIMARY_ACTION_BUTTONS = listOf("btn_prev", "btn_play_pause", "btn_next")
+    private val PROGRESS_NAME_HINTS = arrayOf("progress", "seekbar", "seek_bar", "slider")
     private const val LARGE_ART_HEIGHT_DP = 65f
     private const val BACKGROUND_BLUR_RADIUS_DP = 24f
     private const val MIN_ADAPTIVE_WIDTH_DP = 32f
@@ -69,10 +70,22 @@ internal object MediaCoverAppearanceHook {
     private val states = WeakHashMap<View, CoverState>()
     private val nativeAppearance = HookFeatureConfig.Settings(master = false)
     private val lastLoggedArtworkCandidates = WeakHashMap<View, String>()
+    private val boundArtworkModelsByCover = WeakHashMap<View, Any>()
     private val artworkOverridesByCover = WeakHashMap<View, WeakHashMap<Bitmap, PendingArtworkOverride>>()
     private val backgroundClickTargets = WeakHashMap<View, WeakReference<View>>()
     private val backgroundTapPoints = WeakHashMap<View, TouchPoints>()
     private val backgroundInteractionStates = WeakHashMap<View, BackgroundInteractionState>()
+    private val artworkModelFields = object : ClassValue<List<Field>>() {
+        override fun computeValue(type: Class<*>): List<Field> = buildList {
+            var current: Class<*>? = type
+            while (current != null && current != Any::class.java) {
+                current.declaredFields
+                    .filterNot { Modifier.isStatic(it.modifiers) || it.isSynthetic }
+                    .forEach { add(it) }
+                current = current.superclass
+            }
+        }
+    }
     @Volatile private var lastObservedLogsEnabled = false
     private val settingsListener: (HookFeatureConfig.Settings) -> Unit = ::applyToTrackedViews
 
@@ -122,7 +135,7 @@ internal object MediaCoverAppearanceHook {
         var backgroundClipCaptureObserver: WeakReference<ViewTreeObserver>? = null,
         var backgroundClipCaptureListener: ViewTreeObserver.OnPreDrawListener? = null,
         val loggedBackgroundOutlineEvents: MutableSet<String> = HashSet(),
-        val backgroundColorSnapshots: MutableList<MediaViewColorSnapshot> = ArrayList(),
+        val backgroundColorSnapshots: MutableMap<View, MediaViewColorSnapshot> = WeakHashMap(),
         var backgroundPaletteBitmap: Bitmap? = null,
         var backgroundForegroundColor: Int? = null,
         var lastLoggedControlColorSpec: String? = null,
@@ -152,6 +165,13 @@ internal object MediaCoverAppearanceHook {
         val secondaryProgressTintList: ColorStateList? = null,
         val progressBackgroundTintList: ColorStateList? = null,
         val indeterminateTintList: ColorStateList? = null,
+        var appliedForeground: Int? = null,
+        var appliedTextColors: ColorStateList? = null,
+        var appliedImageColorFilter: ColorFilter? = null,
+        var appliedProgressTintList: ColorStateList? = null,
+        var appliedSecondaryProgressTintList: ColorStateList? = null,
+        var appliedProgressBackgroundTintList: ColorStateList? = null,
+        var appliedIndeterminateTintList: ColorStateList? = null,
     )
 
     private data class TouchPoints(
@@ -237,7 +257,9 @@ internal object MediaCoverAppearanceHook {
                         HookFeatureConfig.MediaCoverMode.SMALL
                     }
                     val adaptiveWidth = settings.master && settings.mediaCoverAdaptiveWidth
-                    val candidate = effectBitmap?.let { findArtworkOverride(view, it) }
+                    val candidate = if (needsArtworkCandidates(settings)) {
+                        effectBitmap?.let { findArtworkOverride(view, it) }
+                    } else null
                     val state = synchronized(states) {
                         states[view] ?: createState(view).also { states[view] = it }
                     }
@@ -272,10 +294,10 @@ internal object MediaCoverAppearanceHook {
                             "cardText=${textContentSpec(host)}"
                         if (state.lastLoggedBitmapSpec != spec) {
                             state.lastLoggedBitmapSpec = spec
-                            HookRuntime.installInfo("Media cover source update: $spec")
+                            HookRuntime.info("Media cover source update: $spec")
                         }
                         if (processedBitmap != null && candidate != null) {
-                            HookRuntime.installInfo(
+                            HookRuntime.info(
                                 "Media cover OEM-processed source applied: " +
                                     "processor=$OEM_BITMAP_PROCESSOR;source=${candidate.source};" +
                                     "effect=${describeBitmap(effectBitmap)};" +
@@ -337,7 +359,8 @@ internal object MediaCoverAppearanceHook {
         }
         if (state.inImmersive == active && !(afterNativeExit && state.compactStyleApplied)) return
         HookRuntime.runtimeInfo {
-            "Media cover immersive=$active, view=${System.identityHashCode(cover)}, compactStyle=${state.compactStyleApplied}"
+            "Media cover immersive=$active, view=${System.identityHashCode(cover)}, " +
+                "compactStyle=${state.compactStyleApplied}"
         }
         if (active) {
             if (state.compactStyleApplied || state.highResolutionArtworkApplied) {
@@ -373,62 +396,15 @@ internal object MediaCoverAppearanceHook {
                         setImmersiveAppearance(cover, true)
                     }
                     if (cover != null && model != null) {
-                        val candidates = runCatching { findArtworkBitmapCandidates(model) }
-                            .getOrElse {
-                                HookRuntime.runtimeWarn(it) { "Media cover display source unavailable" }
-                                emptyList()
-                            }
-                        val displayCandidate = candidates.maxByOrNull {
-                            it.bitmap.width.toLong() * it.bitmap.height
-                        }
-                        val viewOverrides = synchronized(artworkOverridesByCover) {
-                            artworkOverridesByCover.getOrPut(cover) { WeakHashMap() }.also { it.clear() }
-                        }
-                        if (displayCandidate != null) {
-                            val displayPixels = displayCandidate.bitmap.width.toLong() *
-                                displayCandidate.bitmap.height
-                            synchronized(artworkOverridesByCover) {
-                                candidates
-                                    .asSequence()
-                                    .filter { it.bitmap !== displayCandidate.bitmap }
-                                    .filter {
-                                        it.bitmap.width.toLong() * it.bitmap.height < displayPixels
-                                    }
-                                    .forEach { effectCandidate ->
-                                        viewOverrides[effectCandidate.bitmap] =
-                                            PendingArtworkOverride(
-                                                selected = displayCandidate,
-                                                candidateCount = candidates.size,
-                                            )
-                                    }
-                            }
-                        }
-                        if (HookRuntime.isLogsEnabled()) {
-                            val spec = "model=${model.javaClass.name};bitmapCandidates=" +
-                                candidates.take(8).joinToString("|") {
-                                    "${it.source}:bitmap@${System.identityHashCode(it.bitmap)};" +
-                                        describeBitmap(it.bitmap)
-                                }
-                            val displaySource = displayCandidate?.let {
-                                "${it.source}:bitmap@${System.identityHashCode(it.bitmap)};" +
-                                    describeBitmap(it.bitmap)
-                            } ?: "none"
-                            val shouldLog = synchronized(lastLoggedArtworkCandidates) {
-                                val loggedSpec = "$spec;displaySource=$displaySource"
-                                if (lastLoggedArtworkCandidates[cover] == loggedSpec) {
-                                    false
-                                } else {
-                                    lastLoggedArtworkCandidates[cover] = loggedSpec
-                                    true
-                                }
-                            }
-                            if (shouldLog) {
-                                HookRuntime.installInfo(
-                                    "Media cover source candidates: bindingView=" +
-                                        "${System.identityHashCode(cover)};$spec;displaySource=$displaySource",
-                                )
-                            }
-                        }
+                        // Keep the current image model so a settings change can scan it before
+                        // applying the new cover mode, without waiting for another media bind.
+                        synchronized(boundArtworkModelsByCover) { boundArtworkModelsByCover[cover] = model }
+                        val state = synchronized(states) { states[cover] }
+                        updateArtworkCandidates(cover, state, model, HookRuntime.settingsSnapshot(), null)
+                    } else if (cover != null) {
+                        synchronized(boundArtworkModelsByCover) { boundArtworkModelsByCover.remove(cover) }
+                        synchronized(artworkOverridesByCover) { artworkOverridesByCover.remove(cover) }
+                        synchronized(states) { states[cover] }?.highResolutionBitmap = null
                     }
                     val result = chain.proceed()
                     cover?.let {
@@ -438,8 +414,76 @@ internal object MediaCoverAppearanceHook {
                     result
                 },
             )
-            HookRuntime.installInfo("Media cover source candidate diagnostics installed")
+            HookRuntime.installInfo("Media cover source candidate hook installed")
         }.onFailure { HookRuntime.installWarn("Media cover source candidate diagnostics unavailable", it) }
+    }
+
+    private fun needsArtworkCandidates(settings: HookFeatureConfig.Settings): Boolean =
+        settings.master && (settings.mediaCoverMode.isBackground || settings.mediaCoverAdaptiveWidth)
+
+    private fun updateArtworkCandidates(
+        cover: View,
+        state: CoverState?,
+        model: Any,
+        settings: HookFeatureConfig.Settings,
+        currentEffectBitmap: Bitmap?,
+    ) {
+        state?.highResolutionBitmap = null
+        if (!needsArtworkCandidates(settings)) {
+            synchronized(artworkOverridesByCover) { artworkOverridesByCover.remove(cover) }
+            return
+        }
+
+        val candidates = runCatching { findArtworkBitmapCandidates(model) }.getOrElse {
+            synchronized(artworkOverridesByCover) { artworkOverridesByCover.remove(cover) }
+            HookRuntime.runtimeWarn(it) { "Media cover display source unavailable" }
+            return
+        }
+        val displayCandidate = candidates.maxByOrNull {
+            it.bitmap.width.toLong() * it.bitmap.height
+        }
+        val viewOverrides = WeakHashMap<Bitmap, PendingArtworkOverride>()
+        if (displayCandidate != null) {
+            val displayPixels = displayCandidate.bitmap.width.toLong() * displayCandidate.bitmap.height
+            candidates.asSequence()
+                .filter { it.bitmap !== displayCandidate.bitmap }
+                .filter { it.bitmap.width.toLong() * it.bitmap.height < displayPixels }
+                .forEach { effectCandidate ->
+                    viewOverrides[effectCandidate.bitmap] = PendingArtworkOverride(
+                        selected = displayCandidate,
+                        candidateCount = candidates.size,
+                    )
+                }
+        }
+        synchronized(artworkOverridesByCover) { artworkOverridesByCover[cover] = viewOverrides }
+        state?.highResolutionBitmap = currentEffectBitmap?.let { findArtworkOverride(cover, it)?.bitmap }
+
+        if (HookRuntime.isLogsEnabled()) {
+            val spec = "model=${model.javaClass.name};bitmapCandidates=" +
+                candidates.take(8).joinToString("|") {
+                    "${it.source}:bitmap@${System.identityHashCode(it.bitmap)};" +
+                        describeBitmap(it.bitmap)
+                }
+            val displaySource = displayCandidate?.let {
+                "${it.source}:bitmap@${System.identityHashCode(it.bitmap)};" +
+                    describeBitmap(it.bitmap)
+            } ?: "none"
+            val shouldLog = synchronized(lastLoggedArtworkCandidates) {
+                val loggedSpec = "$spec;displaySource=$displaySource"
+                if (lastLoggedArtworkCandidates[cover] == loggedSpec) {
+                    false
+                } else {
+                    lastLoggedArtworkCandidates[cover] = loggedSpec
+                    true
+                }
+            }
+            if (shouldLog) {
+                HookRuntime.info(
+                    "Media cover source candidates: bindingView=" +
+                        "${System.identityHashCode(cover)};$spec;displaySource=$displaySource",
+                )
+            }
+        }
     }
 
     private fun findArtworkBitmapCandidates(model: Any): List<ArtworkBitmapCandidate> {
@@ -512,15 +556,7 @@ internal object MediaCoverAppearanceHook {
         return packageName == modelPackage || packageName.startsWith("$modelPackage.")
     }
 
-    private fun instanceFields(type: Class<*>): List<Field> = buildList {
-        var current: Class<*>? = type
-        while (current != null && current != Any::class.java) {
-            current.declaredFields
-                .filterNot { Modifier.isStatic(it.modifiers) || it.isSynthetic }
-                .forEach { add(it) }
-            current = current.superclass
-        }
-    }
+    private fun instanceFields(type: Class<*>): List<Field> = artworkModelFields.get(type)
 
     private fun readFieldValue(owner: Any, field: Field): Any? = runCatching {
         if (!field.isAccessible) field.isAccessible = true
@@ -533,7 +569,7 @@ internal object MediaCoverAppearanceHook {
         }
         if (pending == null) {
             if (HookRuntime.isLogsEnabled()) {
-                HookRuntime.installInfo(
+                HookRuntime.info(
                     "Media cover source match: effectBitmap@${System.identityHashCode(effectBitmap)};" +
                         "view=${System.identityHashCode(view)};candidate=none;" +
                         "effect=${describeBitmap(effectBitmap)}",
@@ -547,7 +583,7 @@ internal object MediaCoverAppearanceHook {
                 it.bitmap.width.toLong() * it.bitmap.height > effectPixels
         }
         if (HookRuntime.isLogsEnabled()) {
-            HookRuntime.installInfo(
+            HookRuntime.info(
                 "Media cover source match: effectBitmap@${System.identityHashCode(effectBitmap)};" +
                     "view=${System.identityHashCode(view)};" +
                     "candidateCount=${pending.candidateCount};effect=${describeBitmap(effectBitmap)};selected=" +
@@ -626,12 +662,10 @@ internal object MediaCoverAppearanceHook {
 
         // The old implementation forced this page root to clip an extra rectangular outline.
         if (host?.javaClass?.name == MEDIA_CARD_PAGE_ROOT) host.clipToOutline = false
-        if (HookRuntime.isLogsEnabled()) {
-            HookRuntime.installInfo(
-                "Restored OEM media-card outline after hot reload: old=$providerClassName;" +
-                    "new=${nativeProvider.javaClass.name};rootClip=${host?.clipToOutline}",
-            )
-        }
+        HookRuntime.hotReloadInfo(
+            "Restored OEM media-card outline after hot reload: old=$providerClassName;" +
+                "new=${nativeProvider.javaClass.name};rootClip=${host?.clipToOutline}",
+        )
         return true
     }
 
@@ -643,6 +677,9 @@ internal object MediaCoverAppearanceHook {
         val justEnabledLogs = settings.logsEnabled && !lastObservedLogsEnabled
         lastObservedLogsEnabled = settings.logsEnabled
         val tracked = synchronized(states) { states.entries.map { it.key to it.value } }
+        if (justEnabledLogs) synchronized(lastLoggedArtworkCandidates) {
+            lastLoggedArtworkCandidates.clear()
+        }
         if (!settings.logsEnabled) {
             tracked.forEach { (_, state) ->
                 state.pendingResultLog?.let(mainHandler::removeCallbacks)
@@ -657,15 +694,34 @@ internal object MediaCoverAppearanceHook {
         }
         if (tracked.isEmpty()) return
         mainHandler.post {
+            val currentSettings = HookRuntime.settingsSnapshot()
             if (justEnabledLogs) {
-                tracked.forEach { (_, state) -> clearBackgroundOutlineLogDedup(state) }
+                tracked.forEach { (_, state) ->
+                    state.lastLoggedBitmapSpec = null
+                    state.lastLoggedApplySpec = null
+                    state.lastLoggedResultSpec = null
+                    state.lastLoggedOemShaderAspect = null
+                    state.lastLoggedBackgroundBounds = null
+                    state.lastLoggedControlColorSpec = null
+                    clearBackgroundOutlineLogDedup(state)
+                }
             }
             tracked.forEach { (view, state) ->
+                if (synchronized(states) { states[view] !== state }) return@forEach
+                val model = synchronized(boundArtworkModelsByCover) { boundArtworkModelsByCover[view] }
+                model?.let {
+                    val ready = synchronized(artworkOverridesByCover) {
+                        artworkOverridesByCover.containsKey(view)
+                    }
+                    if (needsArtworkCandidates(currentSettings) != ready) {
+                        updateArtworkCandidates(view, state, model, currentSettings, state.nativeEffectBitmap)
+                    }
+                }
                 val immersive = MusicPluginHooks.boundImmersiveState(view)
                 if (immersive != null && immersive != state.inImmersive) {
                     setImmersiveAppearance(view, immersive)
                 } else {
-                    applyAppearance(view, state, settings)
+                    applyAppearance(view, state, currentSettings)
                 }
             }
         }
@@ -699,7 +755,9 @@ internal object MediaCoverAppearanceHook {
             if (state.pendingBackgroundMarginRepair !== repair) return@Runnable
             state.pendingBackgroundMarginRepair = null
             val currentSettings = HookRuntime.settingsSnapshot()
-            if (state.inImmersive || !currentSettings.master || !currentSettings.mediaCoverMode.isBackground) return@Runnable
+            if (state.inImmersive || !currentSettings.master ||
+                !currentSettings.mediaCoverMode.isBackground
+            ) return@Runnable
             if (synchronized(states) { states[cover] !== state }) return@Runnable
 
             val host = findCardHost(cover) ?: return@Runnable
@@ -785,8 +843,8 @@ internal object MediaCoverAppearanceHook {
         }
 
         if (backgroundMode) {
-            val backgroundLayoutChanged = showArtworkBackground(cover, state, background!!, bitmap!!, mode)
-            applyBackgroundColors(cover, state, host!!, bitmap!!)
+            val backgroundLayoutChanged = showArtworkBackground(cover, state, background, bitmap, mode)
+            applyBackgroundColors(cover, state, host, bitmap)
             val coverVisibilityChanged = cover.visibility != View.GONE
             if (coverVisibilityChanged) cover.visibility = View.GONE
             val textInfoLayoutChanged = setTextInfoPosition(textInfo, state, background = true)
@@ -924,7 +982,7 @@ internal object MediaCoverAppearanceHook {
                 "nativeLpHeight=${state.nativeBackgroundLayoutParamsHeight};scaleType=${background.scaleType}"
             if (state.lastLoggedBackgroundBounds != boundsSpec) {
                 state.lastLoggedBackgroundBounds = boundsSpec
-                HookRuntime.installInfo("Media cover background bounds constrained: $boundsSpec")
+                HookRuntime.info("Media cover background bounds constrained: $boundsSpec")
             }
         }
         if (viewChanged) background.invalidate()
@@ -1025,7 +1083,8 @@ internal object MediaCoverAppearanceHook {
         if (cached != null) {
             logBackgroundOutline(
                 message = {
-                    "cached capture reused;${describeBackgroundOutline(background, cached, state.nativeBackgroundOutlineProvider)}"
+                    "cached capture reused;" +
+                        describeBackgroundOutline(background, cached, state.nativeBackgroundOutlineProvider)
                 },
                 onceKey = {
                     "cache-hit:${cached.mode}:${cached.width}x${cached.height}:${cached.viewBoundsOnScreen}"
@@ -1072,9 +1131,9 @@ internal object MediaCoverAppearanceHook {
                 } else {
                     logBackgroundOutline(
                         message = { "capture skipped after pre-draw;mode=$mode;" +
-                            "stateMode=${currentState?.backgroundClipMode};" +
+                            "stateMode=${currentState.backgroundClipMode};" +
                             "coverAlive=${currentCover != null};backgroundAlive=${currentBackground != null};" +
-                            "artworkBackgroundApplied=${currentState?.artworkBackgroundApplied}" },
+                            "artworkBackgroundApplied=${currentState.artworkBackgroundApplied}" },
                     )
                 }
             }
@@ -1223,8 +1282,7 @@ internal object MediaCoverAppearanceHook {
                                     "$localBounds:${outline.radius}"
                             },
                         )
-                    } else if (!delegated && nativeProvider != null && currentState != null &&
-                        HookRuntime.isLogsEnabled()
+                    } else if (!delegated && nativeProvider != null && HookRuntime.isLogsEnabled()
                     ) {
                         warnBackgroundOutline(
                             message = {
@@ -1243,7 +1301,7 @@ internal object MediaCoverAppearanceHook {
                     }
                     if (!delegated) {
                         val captured = currentState?.backgroundClipSnapshot?.outline
-                        if (captured != null) runCatching { outline.set(captured) }
+                        if (captured != null) ignoreFailure { outline.set(captured) }
                         if (outline.isEmpty || !outline.canClip()) {
                             outline.setRect(0, 0, view.width, view.height)
                         }
@@ -1273,7 +1331,8 @@ internal object MediaCoverAppearanceHook {
                         "clip=${background.clipToOutline};providerChanged=$changed;" +
                         "viewBounds=${snapshot.viewBoundsOnScreen};cachedSize=${snapshot.width}x${snapshot.height};" +
                         "delegatesTo=${describeNativeOutlineProvider(state.nativeBackgroundOutlineProvider)};" +
-                        "outline=${describeBackgroundOutline(background, snapshot, state.nativeBackgroundOutlineProvider)}"
+                        "outline=" +
+                            describeBackgroundOutline(background, snapshot, state.nativeBackgroundOutlineProvider)
                 },
                 state = state,
                 onceKey = { "applied:${state.backgroundClipMode}:$changed:${snapshot.width}x${snapshot.height}" },
@@ -1315,7 +1374,7 @@ internal object MediaCoverAppearanceHook {
             }
             if (!firstLog) return
         }
-        HookRuntime.installInfo("Media cover background outline: ${message()}")
+        HookRuntime.runtimeInfo { "Media cover background outline: ${message()}" }
     }
 
     private fun warnBackgroundOutline(
@@ -1332,7 +1391,7 @@ internal object MediaCoverAppearanceHook {
             }
             if (!firstLog) return
         }
-        HookRuntime.installWarn("Media cover background outline: ${message()}", error)
+        HookRuntime.runtimeWarn(error) { "Media cover background outline: ${message()}" }
     }
 
     private fun clearBackgroundOutlineLogDedup(state: CoverState) {
@@ -1382,7 +1441,7 @@ internal object MediaCoverAppearanceHook {
                 state.backgroundPaletteBitmap = bitmap
                 state.backgroundForegroundColor = it
                 if (HookRuntime.isLogsEnabled()) {
-                    HookRuntime.installInfo(
+                    HookRuntime.info(
                         "Media cover background foreground selected: luminance=${formatRatio(sampled / 255f)};" +
                             "color=#${Integer.toHexString(it)};source=${describeBitmap(bitmap)}",
                     )
@@ -1410,9 +1469,10 @@ internal object MediaCoverAppearanceHook {
                     )) ||
                 (view is ProgressBar && seekbarContainer != null && isDescendantOf(view, seekbarContainer))
             if (isTarget) {
-                val alreadySaved = state.backgroundColorSnapshots.any { it.view.get() === view }
-                if (!alreadySaved) state.backgroundColorSnapshots += snapshotMediaViewColors(view)
-                applyMediaForeground(view, foreground)
+                val snapshot = state.backgroundColorSnapshots.getOrPut(view) {
+                    snapshotMediaViewColors(view)
+                }
+                applyMediaForeground(view, foreground, snapshot)
             }
             if (view is ViewGroup) {
                 for (index in 0 until view.childCount) collect(view.getChildAt(index), includeText)
@@ -1435,7 +1495,7 @@ internal object MediaCoverAppearanceHook {
             val colorSpec = "#${Integer.toHexString(foreground)};$buttonSpec"
             if (state.lastLoggedControlColorSpec != colorSpec) {
                 state.lastLoggedControlColorSpec = colorSpec
-                HookRuntime.installInfo("Media cover primary controls colored: $colorSpec")
+                HookRuntime.info("Media cover primary controls colored: $colorSpec")
             }
         }
     }
@@ -1474,33 +1534,62 @@ internal object MediaCoverAppearanceHook {
         indeterminateTintList = (view as? ProgressBar)?.indeterminateTintList,
     )
 
-    private fun applyMediaForeground(view: View, foreground: Int) {
+    private fun applyMediaForeground(
+        view: View,
+        foreground: Int,
+        snapshot: MediaViewColorSnapshot,
+    ) {
         when (view) {
-            is TextView -> view.setTextColor(foreground)
+            is TextView -> {
+                if (snapshot.appliedForeground != foreground ||
+                    view.textColors !== snapshot.appliedTextColors
+                ) {
+                    view.setTextColor(foreground)
+                    snapshot.appliedTextColors = view.textColors
+                }
+            }
             is ImageView -> {
-                view.colorFilter = null
-                view.imageTintList = null
-                view.setColorFilter(foreground, PorterDuff.Mode.SRC_IN)
-                if (view.javaClass.name.contains("lottie", ignoreCase = true)) {
-                    val layerPaint = Paint().apply {
-                        colorFilter = PorterDuffColorFilter(foreground, PorterDuff.Mode.SRC_IN)
+                val isLottie = view.javaClass.name.contains("lottie", ignoreCase = true)
+                if (isLottie || snapshot.appliedForeground != foreground ||
+                    view.imageTintList != null || view.colorFilter !== snapshot.appliedImageColorFilter
+                ) {
+                    view.colorFilter = null
+                    view.imageTintList = null
+                    view.setColorFilter(foreground, PorterDuff.Mode.SRC_IN)
+                    snapshot.appliedImageColorFilter = view.colorFilter
+                    if (isLottie) {
+                        val layerPaint = Paint().apply {
+                            colorFilter = PorterDuffColorFilter(foreground, PorterDuff.Mode.SRC_IN)
+                        }
+                        view.setLayerType(View.LAYER_TYPE_HARDWARE, layerPaint)
                     }
-                    view.setLayerType(View.LAYER_TYPE_HARDWARE, layerPaint)
                 }
             }
             is ProgressBar -> {
-                val muted = ColorStateList.valueOf(Color.argb(
-                    0x66, Color.red(foreground), Color.green(foreground), Color.blue(foreground),
-                ))
-                val secondary = ColorStateList.valueOf(Color.argb(
-                    0xAA, Color.red(foreground), Color.green(foreground), Color.blue(foreground),
-                ))
-                view.progressTintList = ColorStateList.valueOf(foreground)
-                view.secondaryProgressTintList = secondary
-                view.progressBackgroundTintList = muted
-                view.indeterminateTintList = ColorStateList.valueOf(foreground)
+                if (snapshot.appliedForeground != foreground ||
+                    view.progressTintList !== snapshot.appliedProgressTintList ||
+                    view.secondaryProgressTintList !== snapshot.appliedSecondaryProgressTintList ||
+                    view.progressBackgroundTintList !== snapshot.appliedProgressBackgroundTintList ||
+                    view.indeterminateTintList !== snapshot.appliedIndeterminateTintList
+                ) {
+                    val muted = ColorStateList.valueOf(Color.argb(
+                        0x66, Color.red(foreground), Color.green(foreground), Color.blue(foreground),
+                    ))
+                    val secondary = ColorStateList.valueOf(Color.argb(
+                        0xAA, Color.red(foreground), Color.green(foreground), Color.blue(foreground),
+                    ))
+                    view.progressTintList = ColorStateList.valueOf(foreground)
+                    view.secondaryProgressTintList = secondary
+                    view.progressBackgroundTintList = muted
+                    view.indeterminateTintList = ColorStateList.valueOf(foreground)
+                    snapshot.appliedProgressTintList = view.progressTintList
+                    snapshot.appliedSecondaryProgressTintList = view.secondaryProgressTintList
+                    snapshot.appliedProgressBackgroundTintList = view.progressBackgroundTintList
+                    snapshot.appliedIndeterminateTintList = view.indeterminateTintList
+                }
             }
         }
+        snapshot.appliedForeground = foreground
     }
 
     private fun sampleArtworkLuminance(bitmap: Bitmap): Float {
@@ -1525,7 +1614,7 @@ internal object MediaCoverAppearanceHook {
     }
 
     private fun restoreBackgroundColors(state: CoverState) {
-        state.backgroundColorSnapshots.forEach { snapshot ->
+        state.backgroundColorSnapshots.values.forEach { snapshot ->
             val view = snapshot.view.get() ?: return@forEach
             if (view is TextView && snapshot.textColors != null) view.setTextColor(snapshot.textColors)
             if (view is ImageView) {
@@ -1885,7 +1974,7 @@ internal object MediaCoverAppearanceHook {
         val resourceName = runCatching {
             if (view.id == View.NO_ID) "" else view.resources.getResourceEntryName(view.id).lowercase()
         }.getOrDefault("")
-        return listOf("progress", "seekbar", "seek_bar", "slider").any {
+        return PROGRESS_NAME_HINTS.any {
             it in className || it in resourceName
         }
     }
@@ -1902,17 +1991,18 @@ internal object MediaCoverAppearanceHook {
         return found
     }
 
-    private fun applyProgressLayout(cover: View, state: CoverState, large: Boolean): String {
+    private fun applyProgressLayout(cover: View, state: CoverState, large: Boolean): String? {
+        val describe = HookRuntime.isLogsEnabled()
         val saved = state.nativeProgressContainer
-            ?: return "large=$large;container=missing;changed=0;skipped=1"
+            ?: return if (describe) "large=$large;container=missing;changed=0;skipped=1" else null
         if (saved.movedForLarge == large) {
-            return "unchanged;large=$large;containerMoved=${saved.movedForLarge}"
+            return if (describe) "unchanged;large=$large;containerMoved=${saved.movedForLarge}" else null
         }
 
         val container = saved.view.get()
-            ?: return "large=$large;container=collected;changed=0;skipped=1"
+            ?: return if (describe) "large=$large;container=collected;changed=0;skipped=1" else null
         val originalParent = saved.nativeParent.get()
-            ?: return "large=$large;container=native-parent-collected;changed=0;skipped=1"
+            ?: return if (describe) "large=$large;container=native-parent-collected;changed=0;skipped=1" else null
         val coverRow = cover.parent as? RelativeLayout
         var changed = 0
         var skipped = 0
@@ -1937,9 +2027,7 @@ internal object MediaCoverAppearanceHook {
                     textInfoParams != null &&
                     originalParams != null
 
-            if (validHierarchy && coverRow != null && textInfo != null &&
-                textInfoParams != null && originalParams != null
-            ) {
+            if (validHierarchy) {
                 // Move the complete time/seek-bar/time row into the existing
                 // artwork/text RelativeLayout. Its children keep their native
                 // LinearLayout.LayoutParams and weight behavior.
@@ -2004,8 +2092,10 @@ internal object MediaCoverAppearanceHook {
             }
         }
 
-        return "large=$large;containerParent=${container.parent?.javaClass?.name ?: "none"};" +
-            "changed=$changed;skipped=$skipped;moved=${saved.movedForLarge}"
+        return if (describe) {
+            "large=$large;containerParent=${container.parent?.javaClass?.name ?: "none"};" +
+                "changed=$changed;skipped=$skipped;moved=${saved.movedForLarge}"
+        } else null
     }
 
     private fun reparentView(
@@ -2046,7 +2136,7 @@ internal object MediaCoverAppearanceHook {
         mode: HookFeatureConfig.MediaCoverMode,
         adaptiveWidth: Boolean,
         bitmap: Bitmap?,
-        progressChange: String,
+        progressChange: String?,
     ) {
         if (!HookRuntime.isLogsEnabled()) {
             state.pendingResultLog?.let(mainHandler::removeCallbacks)
@@ -2063,10 +2153,10 @@ internal object MediaCoverAppearanceHook {
             "nativeCardHeight=${state.nativeCardHostHeight};backgroundForeground=" +
             (state.backgroundForegroundColor?.let { "#${Integer.toHexString(it)}" } ?: "none") +
             ";backgroundOutline=${background?.outlineProvider?.javaClass?.name ?: "none"};" +
-            "cardText=${textContentSpec(host)};progress={$progressChange}"
+            "cardText=${textContentSpec(host)};progress={${progressChange ?: "not-captured"}}"
         if (state.lastLoggedApplySpec != request) {
             state.lastLoggedApplySpec = request
-            HookRuntime.installInfo("Media cover apply request: $request")
+            HookRuntime.info("Media cover apply request: $request")
         }
 
         state.pendingResultLog?.let(mainHandler::removeCallbacks)
@@ -2100,7 +2190,7 @@ internal object MediaCoverAppearanceHook {
                 "cardText=${textContentSpec(currentHost)};progress=${progressLayoutSpecs(currentHost)}"
             if (state.lastLoggedResultSpec != result) {
                 state.lastLoggedResultSpec = result
-                HookRuntime.installInfo("Media cover measured result: $result")
+                HookRuntime.info("Media cover measured result: $result")
             }
         }
         state.pendingResultLog = resultLog
@@ -2258,7 +2348,7 @@ internal object MediaCoverAppearanceHook {
             state.coverDisplayBitmap = bitmap
             state.highResolutionArtworkApplied = useHighResolution
             if (HookRuntime.isLogsEnabled()) {
-                HookRuntime.installInfo(
+                HookRuntime.info(
                     "Media cover display source switched: highResolution=$useHighResolution;" +
                         "bitmap=${describeBitmap(bitmap)}",
                 )
@@ -2377,7 +2467,7 @@ internal object MediaCoverAppearanceHook {
         state.highResolutionCoverWidth = size.width
         state.highResolutionCoverHeight = size.height
         if (HookRuntime.isLogsEnabled()) {
-            HookRuntime.installInfo(
+            HookRuntime.info(
                 "Media cover OEM crop result: source=${describeBitmap(source)};" +
                     "target=${size.width}x${size.height};output=${describeBitmap(processed)};" +
                     "radius=${radius}px;resolutionScale=$scale",
@@ -2460,7 +2550,7 @@ internal object MediaCoverAppearanceHook {
                 val unavailable = "unavailable:${shaderHost.name}"
                 if (state.lastLoggedOemShaderAspect != unavailable) {
                     state.lastLoggedOemShaderAspect = unavailable
-                    HookRuntime.installWarn("OEM cover shader aspect method is unavailable: $unavailable")
+                    HookRuntime.warn("OEM cover shader aspect method is unavailable: $unavailable")
                 }
             }
             return
@@ -2481,7 +2571,7 @@ internal object MediaCoverAppearanceHook {
                 "uniform=${formatRatio(uniformWidth)}x${formatRatio(uniformHeight)}"
             if (state.lastLoggedOemShaderAspect != spec) {
                 state.lastLoggedOemShaderAspect = spec
-                HookRuntime.installInfo("Media cover OEM shader aspect normalized: $spec")
+                HookRuntime.info("Media cover OEM shader aspect normalized: $spec")
             }
         }
     }
@@ -2569,15 +2659,15 @@ internal object MediaCoverAppearanceHook {
     }
 
     private fun resourceId(resources: Resources, name: String): Int =
-        resources.getIdentifier(name, "id", PLUGIN_PACKAGE)
+        PluginResources.viewId(resources, name)
 
     private fun defaultArtSize(resources: Resources): Int {
-        val id = resources.getIdentifier(DEFAULT_ART_SIZE, "dimen", PLUGIN_PACKAGE)
+        val id = PluginResources.dimensionId(resources, DEFAULT_ART_SIZE)
         return if (id != 0) resources.getDimensionPixelSize(id) else dp(resources, 44f)
     }
 
     private fun dimensionOrDp(resources: Resources, name: String, fallbackDp: Float): Int {
-        val id = resources.getIdentifier(name, "dimen", PLUGIN_PACKAGE)
+        val id = PluginResources.dimensionId(resources, name)
         return if (id != 0) resources.getDimensionPixelSize(id) else dp(resources, fallbackDp)
     }
 

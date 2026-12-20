@@ -3,7 +3,6 @@ package module.sewolon.mediacard
 import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import java.util.concurrent.CopyOnWriteArrayList
@@ -45,7 +44,10 @@ internal object SettingsService : XposedServiceHelper.OnServiceListener {
 
     /** Refresh the active LSPosed scope when settings becomes visible; the cached value can be stale. */
     fun refreshScope() {
-        val service = boundService ?: return
+        val service = boundService ?: run {
+            ModuleLog.serviceWarn("Scope refresh skipped: service unavailable")
+            return
+        }
         val generation = scopeRefreshGeneration.incrementAndGet()
         val previousScopes = connection.activeScopes
         val pending = connection.copy(activeScopes = null)
@@ -73,7 +75,9 @@ internal object SettingsService : XposedServiceHelper.OnServiceListener {
     override fun onServiceBind(service: XposedService) {
         boundService = service
         scopeRefreshGeneration.incrementAndGet()
-        val preferences = runCatching { service.getRemotePreferences(HookFeatureConfig.GROUP) }.getOrNull()
+        val preferences = runCatching { service.getRemotePreferences(HookFeatureConfig.GROUP) }
+            .onFailure { ModuleLog.serviceWarn("Remote preferences unavailable", it) }
+            .getOrNull()
         val activeScopes = readActiveScopes(service)
         connection = Connection(
             preferences = preferences,
@@ -88,26 +92,24 @@ internal object SettingsService : XposedServiceHelper.OnServiceListener {
         boundService = null
         scopeRefreshGeneration.incrementAndGet()
         connection = Connection()
+        logScopeState("service-died", null)
         callbacks.forEach { it(connection) }
     }
 
     private fun readActiveScopes(service: XposedService): Set<String>? =
-        runCatching { service.scope.toSet() }.getOrNull()
+        runCatching { service.scope.toSet() }
+            .onFailure { ModuleLog.serviceWarn("Cannot read active scope", it) }
+            .getOrNull()
 
     private fun logScopeState(event: String, activeScopes: Set<String>?) {
-        val logsEnabled = runCatching {
-            connection.preferences?.getBoolean(HookFeatureConfig.LOGS, false) == true
-        }.getOrDefault(false)
-        if (!logsEnabled) return
-
         val systemUiEnabled = activeScopes?.contains(MediaCardModule.SYSTEM_UI)
         val notificationManagerEnabled = activeScopes?.contains(MediaCardModule.NOTIFICATION_MANAGER)
         val scopes = activeScopes?.sorted()?.joinToString(prefix = "[", postfix = "]") ?: "unknown"
-        Log.i(
-            "MediaCard-LSP",
+        ModuleLog.serviceInfo(
             "Settings scope $event;systemui=$systemUiEnabled;" +
                 "notificationmanager=$notificationManagerEnabled;" +
-                "sufficient=${activeScopes?.containsAll(requiredScopes)};activeScopes=$scopes",
+                "sufficient=${activeScopes?.containsAll(requiredScopes)};" +
+                "preferencesAvailable=${connection.preferences != null};activeScopes=$scopes",
         )
     }
 }

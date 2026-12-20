@@ -12,6 +12,15 @@ internal object HookFeatureConfig {
     const val MEDIA_COVER_ADAPTIVE_WIDTH = "media_cover_adaptive_width"
     const val LOCKSCREEN_LYRICS_WHITELIST = "lockscreen_lyrics_whitelist"
 
+    val observedPreferenceKeys = setOf(
+        MASTER,
+        SWIPE,
+        LOGS,
+        MEDIA_COVER_MODE,
+        MEDIA_COVER_ADAPTIVE_WIDTH,
+        LOCKSCREEN_LYRICS_WHITELIST,
+    )
+
     private val swipeProtectionHookIds = setOf(
         "systemui:music-row-gesture-enabled",
         "systemui:music-row-can-dismiss",

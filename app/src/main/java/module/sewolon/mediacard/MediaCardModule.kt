@@ -77,14 +77,26 @@ class MediaCardModule : XposedModule() {
             "Hot reload received ${param.oldHookHandles.size} old hooks; " +
                 "removed=$unhooked, unhookFailed=$unhookFailures",
         )
-        val saved = param.savedInstanceState as? Pair<*, *> ?: return
+        val saved = param.savedInstanceState as? Pair<*, *> ?: run {
+            HookRuntime.hotReloadWarn("Hot reload has no saved target state")
+            return
+        }
         val first = saved.first as? Pair<*, *>
         // New state wraps target/plugin loaders and the existing OEM manager; accept the
         // previous target/plugin pair too so cross-version reloads remain compatible.
         val targetAndPlugin = if (first?.first is Pair<*, *>) first else null
-        val target = (targetAndPlugin?.first ?: saved.first) as? Pair<*, *> ?: return
-        val packageName = target.first as? String ?: return
-        val classLoader = target.second as? ClassLoader ?: return
+        val target = (targetAndPlugin?.first ?: saved.first) as? Pair<*, *> ?: run {
+            HookRuntime.hotReloadWarn("Hot reload target pair is unavailable")
+            return
+        }
+        val packageName = target.first as? String ?: run {
+            HookRuntime.hotReloadWarn("Hot reload target package is unavailable")
+            return
+        }
+        val classLoader = target.second as? ClassLoader ?: run {
+            HookRuntime.hotReloadWarn("Hot reload target class loader is unavailable")
+            return
+        }
         val managerAndTargets = saved.second as? Pair<*, *>
         val reloadTargets = managerAndTargets?.second as? Pair<*, *>
         val managerAndPlayback = managerAndTargets?.first as? Pair<*, *>
@@ -115,6 +127,7 @@ class MediaCardModule : XposedModule() {
                 .orEmpty()
             MediaCoverAppearanceHook.restoreBackgroundClickTargetsAfterHotReload(backgroundTargets)
         }
+        HookRuntime.hotReloadInfo("Hot reload restored target: $packageName")
     }
 
     private fun installForTarget(packageName: String, loader: ClassLoader) {

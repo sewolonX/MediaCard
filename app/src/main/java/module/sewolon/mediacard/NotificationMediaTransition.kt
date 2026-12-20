@@ -17,13 +17,12 @@ internal class NotificationMediaTransition private constructor(
     private val cover: View,
 ) : InvocationHandler {
     private val ids = card.resources
-    private val pkg = "com.oplus.systemui.plugins"
     private val originalCoverOutline = cover.outlineProvider
     private val originalCoverClip = cover.clipToOutline
     private var geometryAnchor: View? = null
 
     private fun view(name: String): View? {
-        val id = ids.getIdentifier(name, "id", pkg)
+        val id = PluginResources.viewId(ids, name)
         return if (id == 0) null else card.findViewById(id)
     }
 
@@ -108,8 +107,8 @@ internal class NotificationMediaTransition private constructor(
 
         fun fromCover(cover: View): NotificationMediaTransition? {
             val resources = cover.resources
-            val previousId = resources.getIdentifier("btn_prev", "id", "com.oplus.systemui.plugins")
-            val titleId = resources.getIdentifier("title_text_container", "id", "com.oplus.systemui.plugins")
+            val previousId = PluginResources.viewId(resources, "btn_prev")
+            val titleId = PluginResources.viewId(resources, "title_text_container")
             if (previousId == 0 || titleId == 0) return null
             var candidate: View? = cover
             repeat(8) {
@@ -148,9 +147,7 @@ internal class NotificationMediaTransition private constructor(
     fun cornerRadius(): Float = 28f * card.resources.displayMetrics.density
 
     fun coverCornerRadius(): Float {
-        val radiusId = cover.resources.getIdentifier(
-            "media_card_album_art_corner_size", "dimen", "com.oplus.systemui.plugins",
-        )
+        val radiusId = PluginResources.dimensionId(cover.resources, "media_card_album_art_corner_size")
         return if (radiusId != 0) cover.resources.getDimension(radiusId)
         else 10f * cover.resources.displayMetrics.density
     }

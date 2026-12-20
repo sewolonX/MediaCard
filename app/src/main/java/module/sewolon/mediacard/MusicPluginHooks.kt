@@ -1,15 +1,15 @@
 package module.sewolon.mediacard
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.KeyguardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Rect
 import android.media.MediaMetadata
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
-import android.animation.ValueAnimator
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.graphics.Bitmap
-import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -42,6 +42,9 @@ internal object MusicPluginHooks {
     private const val PARSER = "com.oplus.systemui.plugins.shared.data.parse.r"
     private const val ALBUM_ART_RESOURCE_NAME = "com.oplus.systemui.plugins:id/img_album_art"
     private const val ALBUM_ART_CLICK_LISTENER_CLASS = "module.sewolon.mediacard.AlbumArtClickListener"
+    private const val SEEK_ANIMATION_WINDOW_MS = 200L
+    private const val NORMAL_TICK_MIN_MS = 500L
+    private const val NORMAL_TICK_MAX_MS = 2_000L
     private class AlbumArtClickState {
         @Volatile var nativeListener: View.OnClickListener? = null
         @Volatile var wrapper: AlbumArtClickListener? = null
@@ -55,9 +58,36 @@ internal object MusicPluginHooks {
         var card: Any,
         var positionSeconds: Long,
         var lastTickUptime: Long,
+        var lastPositionChangeUptime: Long = lastTickUptime,
+        var syncedMetadata: Any? = null,
+        var syncedTitle: String? = null,
+        var syncedArtist: String? = null,
+        var syncedLyricModel: Any? = null,
+        var syncedLyricLines: List<*>? = null,
+        var syncedLyricLineCount: Int = -1,
+        var syncedSingleLineTime: Long? = null,
+        var syncedSingleLineText: String? = null,
+        var nextLyricAt: Long? = null,
+        var textSyncValid: Boolean = false,
+        var refreshAfterSeek: Boolean = false,
     )
+    private class MediaTextSignature(
+        val title: String?,
+        val artist: String?,
+        val lyricModel: Any?,
+        val lyricLines: List<*>?,
+        val lyricLineCount: Int,
+        val singleLineTime: Long?,
+        val singleLineText: String?,
+    ) {
+        fun matches(other: MediaTextSignature): Boolean =
+            title == other.title && artist == other.artist &&
+                lyricModel === other.lyricModel && lyricLines === other.lyricLines &&
+                lyricLineCount == other.lyricLineCount &&
+                singleLineTime == other.singleLineTime && singleLineText == other.singleLineText
+    }
     private val lyricTickStates = WeakHashMap<View, LyricTickState>()
-    private val boundTrackSignatures = WeakHashMap<View, String>()
+    private val boundMediaTextSignatures = WeakHashMap<View, MediaTextSignature>()
     private val moduleSwitcherCall = ThreadLocal.withInitial { false }
     private val notificationSwitcherAnimations = WeakHashMap<Any, ValueAnimator>()
     private val pendingLyricTransitions = WeakHashMap<View, Runnable>()
@@ -67,6 +97,9 @@ internal object MusicPluginHooks {
         synchronized(pendingLyricTransitions) {
             pendingLyricTransitions.values.forEach(lyricHandler::removeCallbacks)
             pendingLyricTransitions.clear()
+        }
+        synchronized(lyricTickStates) {
+            lyricTickStates.values.forEach { it.textSyncValid = false }
         }
     }
 
@@ -89,7 +122,7 @@ internal object MusicPluginHooks {
 
     private fun syncNotificationCenterText(root: View, card: Any) {
         val position = runCatching {
-            val id = root.resources.getIdentifier("tv_time", "id", "com.oplus.systemui.plugins")
+            val id = PluginResources.viewId(root.resources, "tv_time")
             val value = if (id != 0) root.findViewById<TextView>(id)?.text?.toString() else null
             value?.split(':')?.fold(0L) { total, part -> total * 60L + part.toLong() }?.times(1000L)
         }.getOrNull()
@@ -105,22 +138,68 @@ internal object MusicPluginHooks {
         return root.getGlobalVisibleRect(visible) && !visible.isEmpty
     }
 
+    private fun isVisibleUnlockedCard(root: View): Boolean =
+        isVisibleNotificationCenterCard(root) &&
+            root.context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+
+    private fun mediaMetadata(card: Any): Any? = runCatching {
+        Reflect.field(Reflect.field(card, "c") ?: return@runCatching null, "a")
+    }.getOrNull()
+
+    private fun mediaTitle(metadata: Any): String? =
+        runCatching { Reflect.field(metadata, "h") as? String }.getOrNull()
+
+    private fun mediaArtist(metadata: Any): String =
+        runCatching { Reflect.field(metadata, "i") as? String }.getOrNull().orEmpty()
+
+    private fun mediaLyricModel(metadata: Any): Any? =
+        runCatching { Reflect.field(metadata, "p") }.getOrNull()
+
+    private fun mediaLyricLines(model: Any?): List<*>? =
+        model?.let { runCatching { Reflect.field(it, "a") as? List<*> }.getOrNull() }
+
+    private fun lyricLineTime(line: Any?): Long? =
+        line?.let { runCatching { Reflect.field(it, "a") as? Long }.getOrNull() }
+
+    private fun lyricLineText(line: Any?): String? =
+        line?.let { runCatching { Reflect.field(it, "b") as? String }.getOrNull() }
+
+    private fun startNotificationCenterMarquee(view: TextView?, expectedText: String) {
+        if (view == null || view.isSelected) return
+        // LiveAlertTextView clears selection when it attaches. Start after the visible
+        // card has finished binding, including when the section switcher is unavailable.
+        view.post {
+            if (!HookRuntime.settingsSnapshot().master ||
+                !MusicMediaRowHook.isNotificationCenterForeground() ||
+                view.context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false ||
+                !view.isShown || view.windowVisibility != View.VISIBLE ||
+                view.text?.toString() != expectedText || view.isSelected
+            ) return@post
+            val visible = Rect()
+            if (view.getGlobalVisibleRect(visible) && !visible.isEmpty) view.isSelected = true
+        }
+    }
+
     private fun syncNotificationCenterText(
         root: View, card: Any, positionMillis: Long?, animate: Boolean = false,
     ) {
-        if (!isVisibleNotificationCenterCard(root)) return
-        val locked = root.context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked
-        if (locked != false) return
-        val metadata = Reflect.field(Reflect.field(card, "c") ?: return, "a") ?: return
-        val title = (Reflect.field(metadata, "h") as? String)?.takeIf(String::isNotBlank) ?: return
-        val artist = (Reflect.field(metadata, "i") as? String).orEmpty()
+        if (!isVisibleUnlockedCard(root)) return
+        val metadata = mediaMetadata(card) ?: return
+        val title = mediaTitle(metadata)?.takeIf(String::isNotBlank) ?: return
+        val artist = mediaArtist(metadata)
         val titleLine = if (artist.isBlank()) title else "$title - $artist"
-        val sessionPosition = precisePlaybackPosition(root, card)
+        val lyricModel = mediaLyricModel(metadata)
+        val lyricLines = mediaLyricLines(lyricModel)
+        val singleLine = lyricLines?.takeIf { it.size == 1 }?.firstOrNull()
+        val singleLineTime = lyricLineTime(singleLine)
+        val singleLineText = lyricLineText(singleLine)
+        // Session lookup is only useful when this card has timed lyrics. Plain title and
+        // artist updates still run immediately, including on the first visible bind.
+        val sessionPosition = if (lyricLines.isNullOrEmpty()) null else precisePlaybackPosition(root, card)
         val precisePosition = sessionPosition ?: positionMillis
         var nextLyricAt: Long? = null
         val lyricLine = precisePosition?.let { position ->
-            val lyric = Reflect.field(metadata, "p") ?: return@let null
-            val lines = Reflect.field(lyric, "a") as? List<*> ?: return@let null
+            val lines = lyricLines ?: return@let null
             var active: String? = null
             for (line in lines) {
                 if (line == null) continue
@@ -137,12 +216,13 @@ internal object MusicPluginHooks {
         val secondaryLine = if (lyricLine == null) artist else titleLine
         var changed = false
         fun update(name: String, value: String): Boolean {
-            val id = root.resources.getIdentifier(name, "id", "com.oplus.systemui.plugins")
+            val id = PluginResources.viewId(root.resources, name)
             val view = if (id != 0) root.findViewById<TextView>(id) else null
             if (view != null && view.text?.toString() != value) {
                 view.text = value
                 changed = true
             }
+            startNotificationCenterMarquee(view, value)
             return view != null
         }
         val section = synchronized(lyricTickStates) { lyricTickStates[root]?.section?.get() }
@@ -150,7 +230,16 @@ internal object MusicPluginHooks {
             val switcher = section?.let { Reflect.field(it, field) } ?: return false
             val active = (Reflect.field(switcher, "f") as? TextView)
                 ?: (Reflect.field(switcher, "b") as? TextView)
-            if (active?.text?.toString() == value) return true
+            if (active?.text?.toString() == value) {
+                // The OEM switcher starts its marquee when it is unblocked. Matching
+                // title and artist lines still need that call after the card binds.
+                if (active.isShown && !active.isSelected) {
+                    if (Reflect.field(switcher, "g") == true) Reflect.call(switcher, "b", false)
+                    else Reflect.call(switcher, "a")
+                }
+                startNotificationCenterMarquee(active, value)
+                return true
+            }
             changed = true
             if (animate && animateNotificationSwitcher(switcher, value)) return true
             // The OEM blocks both text switchers when it disables lyric updates on its
@@ -168,6 +257,7 @@ internal object MusicPluginHooks {
             } finally {
                 moduleSwitcherCall.set(false)
             }
+            if (!animate) startNotificationCenterMarquee(Reflect.field(switcher, "f") as? TextView, value)
             return true
         }
         val titleAnimated = runCatching {
@@ -188,12 +278,25 @@ internal object MusicPluginHooks {
                 "rootShown=${root.isShown}, parent=${(root.parent as? View)?.javaClass?.simpleName}"
         }
         scheduleNextLyric(root, card, precisePosition, nextLyricAt, sessionPosition != null)
+        synchronized(lyricTickStates) {
+            lyricTickStates[root]?.takeIf { it.card === card }?.apply {
+                syncedMetadata = metadata
+                syncedTitle = title
+                syncedArtist = artist
+                syncedLyricModel = lyricModel
+                syncedLyricLines = lyricLines
+                syncedLyricLineCount = lyricLines?.size ?: -1
+                syncedSingleLineTime = singleLineTime
+                syncedSingleLineText = singleLineText
+                this.nextLyricAt = nextLyricAt
+                textSyncValid = precisePosition != null
+            }
+        }
     }
 
     private fun precisePlaybackPosition(root: View, card: Any): Long? = runCatching {
-        val metadata = Reflect.field(Reflect.field(card, "c") ?: return@runCatching null, "a")
-            ?: return@runCatching null
-        val title = Reflect.field(metadata, "h") as? String ?: return@runCatching null
+        val metadata = mediaMetadata(card) ?: return@runCatching null
+        val title = mediaTitle(metadata) ?: return@runCatching null
         val manager = root.context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
             ?: return@runCatching null
         val controller = manager.getActiveSessions(null).firstOrNull {
@@ -224,7 +327,9 @@ internal object MusicPluginHooks {
                 syncNotificationCenterText(root, card, null, animate = true)
             }
             pendingLyricTransitions[root] = callback
-            lyricHandler.postDelayed(callback, (nextAt - position).coerceAtLeast(1L))
+            if (!lyricHandler.postDelayed(callback, (nextAt - position).coerceAtLeast(1L))) {
+                pendingLyricTransitions.remove(root)
+            }
         }
     }
 
@@ -267,6 +372,7 @@ internal object MusicPluginHooks {
                     runCatching {
                         Reflect.call(switcher, "a")
                     }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot finish Notification Center lyric fade" } }
+                    startNotificationCenterMarquee(next, value)
                 }
             })
         }
@@ -296,7 +402,7 @@ internal object MusicPluginHooks {
                             (Reflect.field(requireNotNull(model), "a") as? Map<*, *>)?.get("card") != null
                         }.getOrDefault(false)
                         val state = "Music plugin parsed: model=${model != null}, cardTemplate=$cardTemplate"
-                        if (lastParserDiagnostic.getAndSet(state) != state) HookRuntime.info(state)
+                        if (HookRuntime.changedForLog(lastParserDiagnostic, state)) HookRuntime.info(state)
                     }
                     result
                 })
@@ -320,13 +426,16 @@ internal object MusicPluginHooks {
             HookRuntime.hook("plugin:notification-center-switcher-diagnostics:${System.identityHashCode(loader)}",
                 method, XposedInterface.Hooker { chain ->
                     chain.thisObject?.let { notificationSwitcherAnimations.remove(it)?.cancel() }
-                    val before = chain.thisObject?.let { switcher ->
-                        runCatching {
-                            val current = Reflect.field(switcher, "f") as? TextView
-                            "visible=${current?.visibility}, equals=${current?.text?.toString() == chain.args.getOrNull(0)}, " +
-                                "running=${(Reflect.field(switcher, "d") as? ValueAnimator)?.isRunning}"
-                        }.getOrNull()
-                    }
+                    val before = if (HookRuntime.isLogsEnabled()) {
+                        chain.thisObject?.let { switcher ->
+                            runCatching {
+                                val current = Reflect.field(switcher, "f") as? TextView
+                                "visible=${current?.visibility}, " +
+                                    "equals=${current?.text?.toString() == chain.args.getOrNull(0)}, " +
+                                    "running=${(Reflect.field(switcher, "d") as? ValueAnimator)?.isRunning}"
+                            }.getOrNull()
+                        }
+                    } else null
                     val result = chain.proceed()
                     if (!HookRuntime.isLogsEnabled()) return@Hooker result
                     val switcher = chain.thisObject ?: return@Hooker result
@@ -347,7 +456,8 @@ internal object MusicPluginHooks {
                     HookRuntime.runtimeInfo {
                         "Notification Center native text call: field=$field, module=${moduleSwitcherCall.get()}, " +
                             "animate=${chain.args.getOrNull(1)}, running=${animator?.isRunning}, " +
-                            "blocked=${Reflect.field(switcher, "g")}, textLength=${(chain.args.getOrNull(0) as? String)?.length}, " +
+                            "blocked=${Reflect.field(switcher, "g")}, " +
+                            "textLength=${(chain.args.getOrNull(0) as? String)?.length}, " +
                             "firstVisibility=${first?.visibility}, secondVisibility=${second?.visibility}, " +
                             "currentFirst=${current === first}, currentShown=${current?.isShown}, " +
                             "firstParentShown=${(first?.parent as? View)?.isShown}, " +
@@ -431,7 +541,11 @@ internal object MusicPluginHooks {
             if (previousLoader != null) MediaCoverAppearanceHook.adoptCoversAfterReload(views, previousLoader)
             views.forEach(::installAlbumArtClickRouting)
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) restore.run() else Handler(Looper.getMainLooper()).post(restore)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            restore.run()
+        } else {
+            Handler(Looper.getMainLooper()).post(restore)
+        }
     }
 
     private fun unwrapPreviousClickListener(listener: View.OnClickListener?): View.OnClickListener? {
@@ -524,7 +638,7 @@ internal object MusicPluginHooks {
         .getOrDefault(false)
 
     private fun boundMediaSection(cover: View): Any? {
-        val pagerId = cover.resources.getIdentifier("music_viewpager", "id", "com.oplus.systemui.plugins")
+        val pagerId = PluginResources.viewId(cover.resources, "music_viewpager")
         if (pagerId == 0) return null
         var item: View = cover
         while (true) {
@@ -567,7 +681,9 @@ internal object MusicPluginHooks {
                             if (host == MediaCardModule.NOTIFICATION_CENTER_HOST) {
                                 val key = "host-$name"
                                 val state = "Music consumer $key allowed=${result == true}"
-                                if (lastConsumerDiagnostics.put(key, state) != state) HookRuntime.info(state)
+                                if (HookRuntime.changedForLog(lastConsumerDiagnostics, key, state)) {
+                                    HookRuntime.info(state)
+                                }
                             }
                         }
                         result
@@ -586,7 +702,7 @@ internal object MusicPluginHooks {
                         isMusicOrigin(requireNotNull(Reflect.field(requireNotNull(row), "a")))
                     }.getOrDefault(false) } == true
                     val state = "Music notification input count=${rows?.size ?: -1}, music=$musicPresent"
-                    if (lastConsumerDiagnostics.put("input", state) != state) HookRuntime.info(state)
+                    if (HookRuntime.changedForLog(lastConsumerDiagnostics, "input", state)) HookRuntime.info(state)
                     chain.proceed()
                 })
         }.onFailure { HookRuntime.installWarn("Music consumer diagnostics partly unavailable", it) }
@@ -608,17 +724,30 @@ internal object MusicPluginHooks {
                         runCatching {
                             val holder = chain.args.getOrNull(0) ?: return@runCatching
                             val root = Reflect.field(holder, "itemView") as? View ?: return@runCatching
+                            if (!isVisibleUnlockedCard(root)) return@runCatching
                             val card = Reflect.field(holder, "d") ?: return@runCatching
-                            val metadata = Reflect.field(Reflect.field(card, "c") ?: return@runCatching, "a")
-                                ?: return@runCatching
-                            val signature = listOf(
-                                Reflect.field(metadata, "h"), Reflect.field(metadata, "i"),
-                                Reflect.field(metadata, "p") != null,
-                            ).joinToString("\u0000")
-                            val trackChanged = synchronized(boundTrackSignatures) {
-                                boundTrackSignatures.put(root, signature) != signature
+                            val metadata = mediaMetadata(card) ?: return@runCatching
+                            val lyricModel = mediaLyricModel(metadata)
+                            val lyricLines = mediaLyricLines(lyricModel)
+                            val singleLine = lyricLines?.takeIf { it.size == 1 }?.firstOrNull()
+                            val signature = MediaTextSignature(
+                                title = mediaTitle(metadata),
+                                artist = mediaArtist(metadata),
+                                lyricModel = lyricModel,
+                                lyricLines = lyricLines,
+                                lyricLineCount = lyricLines?.size ?: -1,
+                                singleLineTime = lyricLineTime(singleLine),
+                                singleLineText = lyricLineText(singleLine),
+                            )
+                            val textChanged = synchronized(boundMediaTextSignatures) {
+                                boundMediaTextSignatures.put(root, signature)?.matches(signature) != true
                             }
-                            if (trackChanged) syncNotificationCenterText(root, card)
+                            if (textChanged) syncNotificationCenterText(root, card)
+                            else synchronized(lyricTickStates) {
+                                // A same-track OEM rebind can replace its text views. Let the
+                                // next time update verify the visible line instead of skipping it.
+                                lyricTickStates[root]?.textSyncValid = false
+                            }
                         }.onFailure {
                             HookRuntime.runtimeWarn(it) { "Cannot sync bound Notification Center media text" }
                         }
@@ -640,18 +769,19 @@ internal object MusicPluginHooks {
                             val supported = metadata?.let { Reflect.field(it, "q") as? Boolean }
                             fun textViewState(name: String): String {
                                 val root = itemView ?: return "no-root"
-                                val id = root.resources.getIdentifier(name, "id", "com.oplus.systemui.plugins")
+                                val id = PluginResources.viewId(root.resources, name)
                                 val view = if (id != 0) root.findViewById<View>(id) else null
                                 val text = (view as? android.widget.TextView)?.text
                                 return if (view == null) "missing" else
-                                    "${text?.length ?: -1}/${view.visibility}/${view.alpha}/${view.width}x${view.height}"
+                                    "${text?.length ?: -1}/${view.visibility}/${view.alpha}/" +
+                                        "${view.width}x${view.height}"
                             }
                             val state = "locked=$locked, index=$index, card=${card != null}, " +
                                 "title=${title?.length ?: -1}, artist=${artist?.length ?: -1}, " +
                                 "lyricLines=${lyricLines?.size ?: -1}, lyricSupported=$supported, " +
                                 "titleA=${textViewState("title_text_a")}, " +
                                 "contentA=${textViewState("content_text_a")}"
-                            if (lastConsumerDiagnostics.put("media-bind-$index", state) != state) {
+                            if (HookRuntime.changedForLog(lastConsumerDiagnostics, "media-bind-$index", state)) {
                                 HookRuntime.info("OEM media pager bind: $state")
                             }
                         }.onFailure {
@@ -709,7 +839,7 @@ internal object MusicPluginHooks {
                                 "lyricAvailabilityChanged=$lyricAvailabilityChanged, " +
                                 "oldLyric=${oldLyric != null}, newLyric=${newLyric != null}, " +
                                 "lyricChanged=${oldLyric != newLyric}"
-                            if (lastConsumerDiagnostics.put("media-content-compare", state) != state) {
+                            if (HookRuntime.changedForLog(lastConsumerDiagnostics, "media-content-compare", state)) {
                                 HookRuntime.info("OEM media content comparison: $state")
                             }
                         }.onFailure {
@@ -744,12 +874,25 @@ internal object MusicPluginHooks {
                             "com.oplus.systemui.plugins.shared.template.section.media.MediaPlayerCardPageRootView") {
                             root = root.parent as? View ?: return@runCatching
                         }
-                        if (!isVisibleNotificationCenterCard(root)) return@runCatching
+                        if (!isVisibleUnlockedCard(root)) return@runCatching
                         val card = boundCard(root) ?: return@runCatching
                         val sectionInstance = chain.thisObject ?: return@runCatching
                         val seekBar = Reflect.field(sectionInstance, "G") as? View
-                        if (seekBar?.isPressed == true) return@runCatching
+                        if (seekBar?.isPressed == true) {
+                            synchronized(lyricTickStates) {
+                                lyricTickStates[root]?.refreshAfterSeek = true
+                            }
+                            return@runCatching
+                        }
                         val now = android.os.SystemClock.uptimeMillis()
+                        val metadata = mediaMetadata(card)
+                        val title = metadata?.let { mediaTitle(it) }
+                        val artist = metadata?.let { mediaArtist(it) }.orEmpty()
+                        val lyricModel = metadata?.let { mediaLyricModel(it) }
+                        val lyricLines = mediaLyricLines(lyricModel)
+                        val singleLine = lyricLines?.takeIf { it.size == 1 }?.firstOrNull()
+                        val singleLineTime = lyricLineTime(singleLine)
+                        val singleLineText = lyricLineText(singleLine)
                         val (shouldSync, animate) = synchronized(lyricTickStates) {
                             val tick = lyricTickStates[root]
                             if (tick == null) {
@@ -761,19 +904,42 @@ internal object MusicPluginHooks {
                                 // The OEM animates the seek bar through many whole-song positions
                                 // after a drag. Do not turn those intermediate positions into lyrics.
                                 val seekingAnimation = kotlin.math.abs(positionSeconds - tick.positionSeconds) > 2L &&
-                                    now - tick.lastTickUptime < 200L
+                                    now - tick.lastTickUptime < SEEK_ANIMATION_WINDOW_MS
                                 if (seekingAnimation) {
                                     tick.positionSeconds = positionSeconds
                                     tick.lastTickUptime = now
+                                    tick.lastPositionChangeUptime = now
+                                    tick.refreshAfterSeek = true
                                     return@synchronized false to false
                                 }
-                                val changed = tick.card !== card || tick.positionSeconds != positionSeconds ||
-                                    tick.section.get() !== sectionInstance
-                                tick.section = WeakReference(sectionInstance)
+                                val cardChanged = tick.card !== card || tick.section.get() !== sectionInstance
+                                val positionChanged = tick.positionSeconds != positionSeconds
+                                val normalAdvance = positionSeconds - tick.positionSeconds == 1L &&
+                                    now - tick.lastPositionChangeUptime in NORMAL_TICK_MIN_MS..NORMAL_TICK_MAX_MS
+                                val mediaTextSourceStillValid = tick.textSyncValid &&
+                                    metadata != null &&
+                                    tick.syncedMetadata === metadata &&
+                                    tick.syncedTitle == title && tick.syncedArtist == artist &&
+                                    tick.syncedLyricModel === lyricModel &&
+                                    tick.syncedLyricLines === lyricLines &&
+                                    tick.syncedLyricLineCount == (lyricLines?.size ?: -1) &&
+                                    tick.syncedSingleLineTime == singleLineTime &&
+                                    tick.syncedSingleLineText == singleLineText
+                                val nextLineNotDue = tick.nextLyricAt?.let {
+                                    positionSeconds * 1000L < it
+                                } ?: true
+                                val skipRepeatedScan = positionChanged && !cardChanged &&
+                                    !tick.refreshAfterSeek && normalAdvance &&
+                                    mediaTextSourceStillValid && nextLineNotDue
+                                if (tick.section.get() !== sectionInstance) {
+                                    tick.section = WeakReference(sectionInstance)
+                                }
                                 tick.card = card
                                 tick.positionSeconds = positionSeconds
                                 tick.lastTickUptime = now
-                                changed to true
+                                if (positionChanged) tick.lastPositionChangeUptime = now
+                                if (cardChanged || positionChanged) tick.refreshAfterSeek = false
+                                ((cardChanged || positionChanged) && !skipRepeatedScan) to true
                             }
                         }
                         if (shouldSync) syncNotificationCenterText(
@@ -1046,7 +1212,7 @@ private object MusicCarouselStabilityHook {
                 val current = runCatching { Reflect.call(pager, "getCurrentItem") as? Int }.getOrNull()
                 if (current != index) {
                     markProgrammaticPageChange(section, pager)
-                    runCatching { Reflect.call(pager, "setCurrentItem", index, false) }
+                    ignoreFailure { Reflect.call(pager, "setCurrentItem", index, false) }
                     if (HookRuntime.isLogsEnabled()) {
                         HookRuntime.info(
                             "Media carousel selection restored after list diff: from=$current, to=$index, " +

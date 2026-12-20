@@ -9,10 +9,10 @@ import android.os.Parcelable
 import android.service.notification.StatusBarNotification
 import android.view.View
 import io.github.libxposed.api.XposedInterface
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal object NotificationCenterMediaHooks {
     private const val SERVICE_ENTRY = "com.oplus.fluidseeding.data.ServiceEntry"
@@ -121,7 +121,7 @@ internal object MusicLiveAlertHostHook {
                     val state = "route=direct-live-alert, seedlingEligible=$seedlingEligible, " +
                         "hostMapChanged=false, nativeHosts=${nativeHosts ?: "unavailable"}, " +
                         "providerAccepted=${result == true}"
-                    if (lastState.getAndSet(state) != state) HookRuntime.info(state)
+                    if (HookRuntime.changedForLog(lastState, state)) HookRuntime.info(state)
                 }
                 result
             })
@@ -158,7 +158,7 @@ internal object MusicSeedlingServiceHook {
                     bundle.putBoolean(HIDDEN_FLAG, true)
                     if (HookRuntime.isLogsEnabled()) {
                         val state = "UMS media update: entries=${media.size}, noEligibleSession=true, cardHidden=true"
-                        if (lastState.getAndSet(state) != state) HookRuntime.info(state)
+                        if (HookRuntime.changedForLog(lastState, state)) HookRuntime.info(state)
                     }
                     return@Hooker chain.proceed()
                 }
@@ -168,7 +168,7 @@ internal object MusicSeedlingServiceHook {
                 if (HookRuntime.isLogsEnabled()) {
                     val state = "UMS media update: entries=${media.size}, " +
                         "notificationCenterWasHidden=$wasHidden, eligibleSession=$eligibleInPayload"
-                    if (lastState.getAndSet(state) != state) HookRuntime.info(state)
+                    if (HookRuntime.changedForLog(lastState, state)) HookRuntime.info(state)
                 }
                 chain.proceed()
             })
@@ -339,7 +339,9 @@ internal object MusicSeedlingPlayback {
                 }
                 MusicMediaCreationHook.enableCardCreation(seedling)
                 runCatching { Reflect.call(seedling, "postMediaDataUpdate", 1, reason) }
-                    .onSuccess { HookRuntime.runtimeInfo { "Requested native active music card refresh: reason=$reason" } }
+                    .onSuccess {
+                        HookRuntime.runtimeInfo { "Requested native active music card refresh: reason=$reason" }
+                    }
                     .onFailure { HookRuntime.runtimeWarn(it) { "Cannot request native active music card refresh" } }
             }
             val now = android.os.SystemClock.uptimeMillis()
@@ -573,7 +575,7 @@ internal object MusicMediaRowHook {
             val manager = Reflect.findClass(
                 "com.oplus.systemui.statusbar.notification.customcard.OplusCustomRowControllerManager", loader,
             )
-            installControllerCapture(manager)
+            installControllerCapture(manager, loader)
             val rowType = Reflect.findClass(MusicMediaRowClassifier.ROW_CLASS, loader)
             val companionType = Reflect.findClass(MusicMediaRowClassifier.COMPANION_CLASS, loader)
             val rowCompanion = requireNotNull(rowType.getField("Companion").get(null))
@@ -609,7 +611,7 @@ internal object MusicMediaRowHook {
         }.onFailure { HookRuntime.installWarn("Music row visibility hook unavailable", it) }
     }
 
-    private fun installControllerCapture(manager: Class<*>) {
+    private fun installControllerCapture(manager: Class<*>, loader: ClassLoader) {
         manager.declaredConstructors.forEachIndexed { index, constructor ->
             HookRuntime.hook("systemui:music-row-manager-instance:$index", constructor,
                 XposedInterface.Hooker { chain ->
@@ -624,7 +626,7 @@ internal object MusicMediaRowHook {
                 Reflect.findClass(
                     "com.oplus.systemui.statusbar.notification.customcard." +
                         "OplusCustomRowControllerManager\$RequestImmersiveStateListener",
-                    manager.classLoader,
+                    manager.classLoader ?: loader,
                 ),
             )
             HookRuntime.hook("systemui:music-row-manager-immersive-listener", callback,
@@ -921,7 +923,7 @@ internal object MusicMediaRowHook {
             if (row.visibility != View.VISIBLE) {
                 row.visibility = View.VISIBLE
                 row.alpha = 1f
-                runCatching { Reflect.call(row, "resetTranslation") }
+                ignoreFailure { Reflect.call(row, "resetTranslation") }
                 row.requestLayout()
                 row.invalidate()
             }
@@ -1135,7 +1137,9 @@ internal object MusicMediaRowHook {
     private inline fun logRestoreState(state: () -> String) {
         if (!HookRuntime.isLogsEnabled()) return
         val message = state()
-        if (lastRestoreState.getAndSet(message) != message) HookRuntime.info("Music row restore state: $message")
+        if (HookRuntime.changedForLog(lastRestoreState, message)) {
+            HookRuntime.info("Music row restore state: $message")
+        }
     }
 
     private fun isMusicEntry(entry: Any?, companion: Any, classifier: java.lang.reflect.Method): Boolean = runCatching {
@@ -1170,7 +1174,7 @@ internal object MusicMediaRowHook {
                     if (oldVisibility != View.VISIBLE) {
                         row.visibility = View.VISIBLE
                         row.alpha = 1f
-                        runCatching { Reflect.call(row, "resetTranslation") }
+                        ignoreFailure { Reflect.call(row, "resetTranslation") }
                         row.requestLayout()
                         row.invalidate()
                         HookRuntime.runtimeInfo {

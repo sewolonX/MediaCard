@@ -3,14 +3,14 @@ package module.sewolon.mediacard
 import android.media.MediaMetadata
 import io.github.libxposed.api.XposedInterface
 import java.util.AbstractList
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** ColorOS media policy admission only. Lyric data and rendering remain owned by the player/ROM. */
 internal object LockscreenLyricsWhitelistHook {
     private const val PREFIX = "systemui:lockscreen-lyrics-whitelist:"
-    private val entranceLogged = AtomicBoolean(false)
-    private val supportLogged = AtomicBoolean(false)
-    private val rusLogged = AtomicBoolean(false)
+    private val entranceLogged = AtomicLong(Long.MIN_VALUE)
+    private val supportLogged = AtomicLong(Long.MIN_VALUE)
+    private val rusLogged = AtomicLong(Long.MIN_VALUE)
 
     fun install(loader: ClassLoader) {
         runCatching {
@@ -61,8 +61,10 @@ internal object LockscreenLyricsWhitelistHook {
         }
     }
 
-    private fun logAdmissionOnce(flag: AtomicBoolean, gate: String) {
-        if (HookRuntime.isLogsEnabled() && flag.compareAndSet(false, true)) {
+    private fun logAdmissionOnce(flag: AtomicLong, gate: String) {
+        if (!HookRuntime.isLogsEnabled()) return
+        val epoch = HookRuntime.currentLogsEpoch()
+        if (flag.getAndSet(epoch) != epoch) {
             HookRuntime.runtimeInfo { "Lock screen lyrics admitted media policy: $gate" }
         }
     }

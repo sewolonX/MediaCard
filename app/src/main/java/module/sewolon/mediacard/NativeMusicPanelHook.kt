@@ -1,20 +1,22 @@
 package module.sewolon.mediacard
 
-import android.content.Context
 import android.animation.ValueAnimator
+import android.content.Context
 import android.graphics.Rect
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewTreeObserver
 import io.github.libxposed.api.XposedInterface
-import java.lang.reflect.Modifier
 import java.lang.ref.WeakReference
+import java.lang.reflect.Modifier
 
 /** Opens the OEM PhoneStyle media dialog directly from a SystemUI media-card cover. */
 internal object NativeMusicPanelHook {
     private const val SEPARATE_QS_MANAGER = "com.oplus.systemui.separate.OplusSeparateQSManager"
     private const val SEPARATE_QS_PLUGIN = "com.android.systemui.plugins.qs.OplusSeparateQSPlugin"
+    private const val MEDIA_DIALOG_LAUNCH_CONTROLLER =
+        "com.oplusos.systemui.animation.MediaDialogLaunchAnimatorController"
 
     @Volatile private var separateQsManager: Any? = null
     @Volatile private var managerType: Class<*>? = null
@@ -248,15 +250,15 @@ internal object NativeMusicPanelHook {
                 HookRuntime.hook("systemui:phone-style-notification-elements:${method.name}", method,
                     XposedInterface.Hooker { chain ->
                         val transition = notificationTransition
-                        if (transition != null) runCatching {
-                            val pair = chain.args.getOrNull(0) ?: return@runCatching
+                        if (transition != null) ignoreFailure {
+                            val pair = chain.args.getOrNull(0) ?: return@ignoreFailure
                             if (Reflect.call(pair, "getFirst") === transition.anchor()) {
                                 chain.args[0] = Pair(transition.anchor(), transition.cornerRadius())
                             }
                         }
                         val result = chain.proceed()
                         if (chain.thisObject === openedController && result != null &&
-                            result.javaClass.name == "com.oplusos.systemui.animation.MediaDialogLaunchAnimatorController"
+                            result.javaClass.name == MEDIA_DIALOG_LAUNCH_CONTROLLER
                         ) runCatching {
                             val active = notificationTransition ?: return@runCatching
                             notificationMediaController = result
@@ -271,7 +273,9 @@ internal object NativeMusicPanelHook {
                             field.isAccessible = true
                             if (field.get(result) == null && detail != null) {
                                 field.set(result, active.proxy(providerType, detail))
-                                HookRuntime.runtimeInfo { "Notification media views connected to OEM PhoneStyle transition" }
+                                HookRuntime.runtimeInfo {
+                                    "Notification media views connected to OEM PhoneStyle transition"
+                                }
                             }
                         }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot connect notification media transition" } }
                         result
@@ -431,6 +435,7 @@ internal object NativeMusicPanelHook {
                 if (hiddenBackgroundBranch?.get() === sourceBranch) {
                     val fraction = ((SystemClock.uptimeMillis() - branchFadeStart) / 180f).coerceIn(0f, 1f)
                     sourceBranch.alpha = originalBranchAlpha * (1f - fraction)
+                    if (fraction >= 1f) removeBranchFadeListener()
                 }
                 true
             }
