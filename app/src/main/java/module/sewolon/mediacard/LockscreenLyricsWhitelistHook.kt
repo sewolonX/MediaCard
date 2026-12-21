@@ -11,6 +11,9 @@ internal object LockscreenLyricsWhitelistHook {
     private val entranceLogged = AtomicLong(Long.MIN_VALUE)
     private val supportLogged = AtomicLong(Long.MIN_VALUE)
     private val rusLogged = AtomicLong(Long.MIN_VALUE)
+    private val entranceCount = AtomicLong()
+    private val supportCount = AtomicLong()
+    private val rusCount = AtomicLong()
 
     fun install(loader: ClassLoader) {
         runCatching {
@@ -22,7 +25,7 @@ internal object LockscreenLyricsWhitelistHook {
                 val original = chain.proceed()
                 val packageName = chain.getArg(0) as? String
                 if (original is Number && original.toInt() == 0 && !packageName.isNullOrBlank()) {
-                    logAdmissionOnce(entranceLogged, "lyric entrance")
+                    logAdmissionOnce(entranceLogged, entranceCount, "lyric entrance")
                     52
                 } else original
             })
@@ -35,7 +38,7 @@ internal object LockscreenLyricsWhitelistHook {
                     val original = chain.proceed()
                     val packageName = chain.getArg(0) as? String
                     if (original == false && !packageName.isNullOrBlank()) {
-                        logAdmissionOnce(supportLogged, "lyric support")
+                        logAdmissionOnce(supportLogged, supportCount, "lyric support")
                         true
                     } else original
                 })
@@ -61,11 +64,15 @@ internal object LockscreenLyricsWhitelistHook {
         }
     }
 
-    private fun logAdmissionOnce(flag: AtomicLong, gate: String) {
+    private fun logAdmissionOnce(flag: AtomicLong, count: AtomicLong, gate: String) {
         if (!HookRuntime.isLogsEnabled()) return
         val epoch = HookRuntime.currentLogsEpoch()
         if (flag.getAndSet(epoch) != epoch) {
-            HookRuntime.runtimeInfo { "Lock screen lyrics admitted media policy: $gate" }
+            count.set(1)
+            HookRuntime.runtimeInfo { "Lock screen lyrics admitted media policy: $gate;count=1" }
+        } else {
+            val current = count.incrementAndGet()
+            HookRuntime.runtimeInfo { "Lock screen lyrics admission repeated: $gate;count=$current" }
         }
     }
 
@@ -76,7 +83,7 @@ internal object LockscreenLyricsWhitelistHook {
 
         override fun contains(element: Any?): Boolean {
             if (element is String && element.isNotBlank()) {
-                logAdmissionOnce(rusLogged, "RUS whitelist")
+                logAdmissionOnce(rusLogged, rusCount, "RUS whitelist")
                 return true
             }
             return source.contains(element)

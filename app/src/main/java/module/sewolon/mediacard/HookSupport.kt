@@ -33,6 +33,7 @@ internal object HookRuntime {
     @Volatile private var preferencesListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private val settingsListeners = CopyOnWriteArrayList<(HookFeatureConfig.Settings) -> Unit>()
     private val logsEpoch = AtomicLong()
+    private val repeatedDiagnostics = ConcurrentHashMap<String, AtomicLong>()
 
     fun attach(module: XposedModule) {
         this.module = module
@@ -45,13 +46,28 @@ internal object HookRuntime {
     fun changedForLog(previous: AtomicReference<String>, message: String): Boolean {
         if (!settings.logsEnabled) return false
         val keyed = "${logsEpoch.get()}\u0000$message"
-        return previous.getAndSet(keyed) != keyed
+        val source = "atomic:${System.identityHashCode(previous)}"
+        val changed = previous.getAndSet(keyed) != keyed
+        countRepeatedDiagnostic(source, changed)
+        return changed
     }
 
     fun changedForLog(previous: ConcurrentHashMap<String, String>, key: String, message: String): Boolean {
         if (!settings.logsEnabled) return false
         val keyed = "${logsEpoch.get()}\u0000$message"
-        return previous.put(key, keyed) != keyed
+        val source = "map:${System.identityHashCode(previous)}:$key"
+        val changed = previous.put(key, keyed) != keyed
+        countRepeatedDiagnostic(source, changed)
+        return changed
+    }
+
+    private fun countRepeatedDiagnostic(source: String, changed: Boolean) {
+        if (changed) {
+            repeatedDiagnostics.remove(source)
+            return
+        }
+        val count = repeatedDiagnostics.computeIfAbsent(source) { AtomicLong(1) }.incrementAndGet()
+        runtimeInfo { "Diagnostic repeated: source=$source;count=$count" }
     }
 
     fun settingsSnapshot(): HookFeatureConfig.Settings = settings
