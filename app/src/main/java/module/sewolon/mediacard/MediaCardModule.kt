@@ -35,8 +35,14 @@ class MediaCardModule : XposedModule() {
             val target = Pair.create(packageName, classLoader)
             val targetAndPlugin = Pair.create(target, pluginClassLoader)
             val reloadTargets = Pair.create(
-                MusicPluginHooks.prepareForHotReload(),
-                MediaCoverAppearanceHook.snapshotBackgroundClickTargetsForHotReload(),
+                Pair.create(
+                    MusicPluginHooks.prepareForHotReload(),
+                    MediaCoverAppearanceHook.snapshotArtworkModelsForHotReload(),
+                ),
+                Pair.create(
+                    MediaCoverAppearanceHook.snapshotBackgroundClickTargetsForHotReload(),
+                    MusicMediaRowHook.snapshotForHotReload(),
+                ),
             )
             val managerAndPlayback = Pair.create(
                 NativeMusicPanelHook.managerForHotReload(),
@@ -47,6 +53,10 @@ class MediaCardModule : XposedModule() {
                 Pair.create(targetAndPlugin, managerAndTargets),
             )
         }
+        MusicSeedlingPlayback.prepareForHotReload()
+        MusicMediaRowHook.prepareForHotReload()
+        MediaCoverAppearanceHook.prepareForHotReload()
+        HookRuntime.detachPreferencesForHotReload()
         HookRuntime.hotReloadInfo("Approving API 102 hot reload")
         return true
     }
@@ -111,23 +121,60 @@ class MediaCardModule : XposedModule() {
         if (targetAndPlugin != null) NativeMusicPanelHook.restoreManager(savedManager)
         installForTarget(packageName, classLoader)
         if (packageName == SYSTEM_UI) {
+            val artAndModels = reloadTargets?.first as? Pair<*, *>
+            val pluginSnapshot = artAndModels?.first as? Pair<*, *>
+            val backgroundAndRow = reloadTargets?.second as? Pair<*, *>
+            (backgroundAndRow?.second as? Pair<*, *>)
+                ?.let(MusicMediaRowHook::restoreAfterHotReload)
             (managerAndPlayback?.second as? Pair<*, *>)?.let(MusicSeedlingPlayback::restoreInstancesAfterHotReload)
             pluginClassLoader?.let(MusicPluginHooks::install)
-            val albumArtViews = (reloadTargets?.first as? List<*>)
+            val albumArtViews = ((pluginSnapshot?.first ?: artAndModels?.first ?: reloadTargets?.first) as? List<*>)
                 ?.mapNotNull { it as? android.view.View }
                 .orEmpty()
-            MusicPluginHooks.restoreAlbumArtClickRoutingAfterHotReload(albumArtViews)
-            val backgroundTargets = (reloadTargets?.second as? List<*>)
+            val sections = (pluginSnapshot?.second as? List<*>)
                 ?.mapNotNull { item ->
-                    val pair = item as? Pair<*, *> ?: return@mapNotNull null
+                    val pair = savedViewPair(item) ?: return@mapNotNull null
+                    val root = pair.first as? android.view.View ?: return@mapNotNull null
+                    val section = pair.second ?: return@mapNotNull null
+                    root to section
+                }.orEmpty()
+            val artworkModels = (artAndModels?.second as? List<*>)
+                ?.mapNotNull { item ->
+                    val pair = savedViewPair(item) ?: return@mapNotNull null
+                    val cover = pair.first as? android.view.View ?: return@mapNotNull null
+                    val model = pair.second ?: return@mapNotNull null
+                    cover to model
+                }.orEmpty()
+            MusicPluginHooks.restoreAlbumArtClickRoutingAfterHotReload(albumArtViews, sections, artworkModels)
+            val backgroundTargets = ((backgroundAndRow?.first ?: reloadTargets?.second) as? List<*>)
+                ?.mapNotNull { item ->
+                    val pair = savedViewPair(item) ?: return@mapNotNull null
                     val background = pair.first as? android.view.View ?: return@mapNotNull null
                     val cover = pair.second as? android.view.View ?: return@mapNotNull null
                     background to cover
                 }
                 .orEmpty()
+            HookRuntime.hotReloadInfo(
+                "Restoring live media views: covers=${albumArtViews.size}, " +
+                    "sections=${sections.size}, artworkModels=${artworkModels.size}, " +
+                    "backgroundTargets=${backgroundTargets.size}, " +
+                    "notificationPanel=${MusicMediaRowHook.isNotificationCenterForeground()}",
+            )
             MediaCoverAppearanceHook.restoreBackgroundClickTargetsAfterHotReload(backgroundTargets)
+            if (MusicMediaRowHook.isNotificationCenterForeground() &&
+                MusicSeedlingPlayback.hasEligibleMediaSession()
+            ) MusicSeedlingPlayback.scheduleActiveCardRefresh("module-hot-reload", 0L)
         }
         HookRuntime.hotReloadInfo("Hot reload restored target: $packageName")
+    }
+
+    private fun savedViewPair(item: Any?): kotlin.Pair<Any?, Any?>? = when (item) {
+        is Pair<*, *> -> item.first to item.second
+        // Earlier generations used Kotlin Pair, whose class may belong to their old loader.
+        else -> item?.takeIf { it.javaClass.name == "kotlin.Pair" }?.let { previous ->
+            runCatching { Reflect.field(previous, "first") to Reflect.field(previous, "second") }
+                .getOrNull()
+        }
     }
 
     private fun installForTarget(packageName: String, loader: ClassLoader) {

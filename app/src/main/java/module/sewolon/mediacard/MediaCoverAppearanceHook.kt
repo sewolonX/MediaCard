@@ -397,6 +397,7 @@ internal object MediaCoverAppearanceHook {
                         setImmersiveAppearance(cover, true)
                     }
                     if (cover != null && model != null) {
+                        MusicPluginHooks.rememberNotificationCenterSection(section, cover)
                         // Keep the current image model so a settings change can scan it before
                         // applying the new cover mode, without waiting for another media bind.
                         synchronized(boundArtworkModelsByCover) { boundArtworkModelsByCover[cover] = model }
@@ -1879,19 +1880,61 @@ internal object MediaCoverAppearanceHook {
         }.getOrElse { listener }
     }
 
-    internal fun snapshotBackgroundClickTargetsForHotReload(): List<Pair<View, View>> =
+    internal fun snapshotBackgroundClickTargetsForHotReload(): List<android.util.Pair<View, View>> =
         synchronized(backgroundClickTargets) {
             backgroundClickTargets.mapNotNull { (background, reference) ->
-                reference.get()?.let { cover -> background to cover }
+                reference.get()?.let { cover -> android.util.Pair.create(background, cover) }
             }
         }
 
+    internal fun snapshotArtworkModelsForHotReload(): List<android.util.Pair<View, Any>> =
+        synchronized(boundArtworkModelsByCover) {
+            boundArtworkModelsByCover.map { (cover, model) -> android.util.Pair.create(cover, model) }
+        }
+
+    internal fun prepareForHotReload() {
+        // In particular, a queued applyAppearance from the old class loader must not
+        // repaint a cover after the new renderer has adopted that same live View.
+        mainHandler.removeCallbacksAndMessages(null)
+        synchronized(states) {
+            states.values.forEach { state ->
+                state.pendingResultLog = null
+                state.pendingBackgroundMarginRepair = null
+            }
+        }
+    }
+
+    internal fun restoreArtworkModelsAfterHotReload(models: List<Pair<View, Any>>) {
+        models.forEach { (cover, model) ->
+            runCatching {
+                val state = synchronized(states) {
+                    states[cover] ?: createState(cover).also { states[cover] = it }
+                }
+                MusicPluginHooks.boundImmersiveState(cover)?.let { state.inImmersive = it }
+                synchronized(boundArtworkModelsByCover) { boundArtworkModelsByCover[cover] = model }
+                val nativeBitmap = runCatching {
+                    Reflect.field(Reflect.field(Reflect.field(model, "a") ?: return@runCatching null, "d")
+                        ?: return@runCatching null, "a") as? Bitmap
+                }.getOrNull()
+                state.nativeEffectBitmap = nativeBitmap
+                if (nativeBitmap == null) {
+                    state.bitmap = null
+                    state.coverDisplayBitmap = null
+                }
+                updateArtworkCandidates(cover, state, model, HookRuntime.settingsSnapshot(), nativeBitmap)
+                if (!state.inImmersive) applyAppearance(cover, state, HookRuntime.settingsSnapshot())
+            }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot restore bound media artwork after hot reload" } }
+        }
+    }
+
     /** Release the outgoing renderer's layout before measuring a card already on screen. */
-    internal fun adoptCoversAfterReload(views: List<View>, previousLoader: ClassLoader) {
+    internal fun adoptCoversAfterReload(
+        views: List<View>, previousLoader: ClassLoader, models: List<Pair<View, Any>> = emptyList(),
+    ) {
         runCatching {
             val renderer = Reflect.findClass(MediaCoverAppearanceHook::class.java.name, previousLoader)
-            val previous = Reflect.staticField(renderer, "INSTANCE") ?: return
-            val snapshots = Reflect.staticField(renderer, "states") as? MutableMap<*, *> ?: return
+            val previous = Reflect.staticField(renderer, "INSTANCE") ?: return@runCatching
+            val snapshots = Reflect.staticField(renderer, "states") as? MutableMap<*, *> ?: return@runCatching
             val apply = renderer.declaredMethods.single {
                 it.name == "applyAppearance" && it.parameterTypes.size == 3
             }.apply { isAccessible = true }
@@ -1924,6 +1967,7 @@ internal object MediaCoverAppearanceHook {
                 }.onFailure { HookRuntime.runtimeWarn(it) { "Cannot restore the previous layout of a media cover" } }
             }
         }.onFailure { HookRuntime.runtimeWarn(it) { "Previous media cover snapshots unavailable" } }
+        restoreArtworkModelsAfterHotReload(models)
     }
 
     internal fun restoreBackgroundClickTargetsAfterHotReload(targets: List<Pair<View, View>>) {

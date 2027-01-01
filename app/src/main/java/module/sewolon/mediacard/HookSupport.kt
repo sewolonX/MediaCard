@@ -107,6 +107,20 @@ internal object HookRuntime {
         }
     }
 
+    /** A reloaded module must not keep the old generation alive through Remote Preferences. */
+    fun detachPreferencesForHotReload() {
+        synchronized(this) {
+            val current = preferences
+            val listener = preferencesListener
+            if (current != null && listener != null) {
+                ignoreFailure { current.unregisterOnSharedPreferenceChangeListener(listener) }
+            }
+            preferences = null
+            preferencesListener = null
+            settingsListeners.clear()
+        }
+    }
+
     private fun publishSettings(updated: HookFeatureConfig.Settings) {
         val previous = settings
         settings = updated

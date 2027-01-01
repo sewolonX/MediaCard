@@ -257,12 +257,32 @@ internal object MusicSeedlingPlayback {
     fun eligibleMediaCount(): Int = eligibleSessionKeys.size
     fun hasSeedlingInstance(): Boolean = mediaSeedling != null
 
-    fun instancesForHotReload(): android.util.Pair<Any?, Any?> =
-        android.util.Pair.create(mediaSeedling, mediaCombineLatest)
+    fun instancesForHotReload(): android.util.Pair<*, *> = android.util.Pair.create(
+        android.util.Pair.create(mediaSeedling, mediaCombineLatest),
+        android.util.Pair.create(eligibleSessionKeys.toList(), HashMap(playbackStates)),
+    )
+
+    fun prepareForHotReload() = cancelPendingRefresh()
 
     fun restoreInstancesAfterHotReload(instances: android.util.Pair<*, *>) {
-        mediaSeedling = instances.first
-        mediaCombineLatest = instances.second
+        val runtime = instances.first as? android.util.Pair<*, *>
+        mediaSeedling = if (runtime != null) runtime.first else instances.first
+        mediaCombineLatest = if (runtime != null) runtime.second else instances.second
+        val cache = if (runtime != null) instances.second as? android.util.Pair<*, *> else null
+        eligibleSessionKeys.clear()
+        (cache?.first as? List<*>)?.filterIsInstance<String>()?.let(eligibleSessionKeys::addAll)
+        playbackStates.clear()
+        (cache?.second as? Map<*, *>)?.forEach { (key, state) ->
+            if (key is String && state is Int) playbackStates[key] = state
+        }
+        // The eligibility maps belong to the old module class loader. Rebuild them from
+        // the live OEM entries before any shade-open or media-row callback can query them.
+        val entries = mediaCombineLatest?.let { runCatching { Reflect.field(it, "entries") as? Map<*, *> }.getOrNull() }
+        if (entries != null) reconcileForNotificationCenter()
+        HookRuntime.hotReloadInfo(
+            "Restored media playback state: eligible=${eligibleSessionKeys.size}, " +
+                "entriesAvailable=${entries != null}",
+        )
     }
 
     fun shouldRetainCard(): Boolean = hasEligibleMediaSession()
@@ -391,6 +411,7 @@ internal object MusicMediaCreationHook {
     private const val MEDIA_DATA = "com.oplus.systemui.seedlingservice.mediaControl.SeedlingMediaData"
     private val allowCreateFields = ConcurrentHashMap<Class<*>, java.lang.reflect.Field>()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val lastMediaDataInput = AtomicReference<String>()
 
     fun enableCardCreation(seedling: Any) {
         runCatching {
@@ -427,6 +448,7 @@ internal object MusicMediaCreationHook {
                     if (HookRuntime.isLogsEnabled()) {
                         HookRuntime.info(
                             "Seedling media state: key=${key?.let(::mediaKeyForLog)}, state=$currentState, " +
+                            "song=${mediaSongSignature(data)}, " +
                             "eligible=false, remaining=${MusicSeedlingPlayback.eligibleMediaCount()}, " +
                                 "action=allow-stop"
                         )
@@ -448,6 +470,7 @@ internal object MusicMediaCreationHook {
                 if (HookRuntime.isLogsEnabled()) {
                     HookRuntime.info(
                         "Seedling media state: key=${key?.let(::mediaKeyForLog)}, state=$currentState, " +
+                            "song=${mediaSongSignature(data)}, " +
                             "eligible=true, becameEligible=$becameEligible, " +
                             "active=${MusicSeedlingPlayback.eligibleMediaCount()}, action=allow-create"
                     )
@@ -478,6 +501,42 @@ internal object MusicMediaCreationHook {
             })
             HookRuntime.installInfo("Meizu Music media card creation hook installed")
         }.onFailure { HookRuntime.installWarn("Meizu Music media card creation hook unavailable", it) }
+
+        runCatching {
+            val client = Reflect.findClass("com.oplus.systemui.media.seedling.client.AbsMediaClient", loader)
+            val sourceData = Reflect.findClass("com.android.systemui.media.controls.shared.model.MediaData", loader)
+            val loaded = client.getDeclaredMethod("onMediaDataLoaded", sourceData)
+            HookRuntime.hook("systemui:media-data-client-input", loaded, XposedInterface.Hooker { chain ->
+                if (HookRuntime.isLogsEnabled()) {
+                    val data = chain.args.getOrNull(0)
+                    val state = "OEM media client input: song=${mediaSongSignature(data)}, " +
+                        "client=${chain.thisObject?.let(System::identityHashCode)}"
+                    if (HookRuntime.changedForLog(lastMediaDataInput, state)) HookRuntime.info(state)
+                }
+                chain.proceed()
+            })
+        }.onFailure { HookRuntime.installWarn("OEM media client input diagnostics unavailable", it) }
+
+        runCatching {
+            val controller = Reflect.findClass("com.oplus.systemui.media.seedling.OplusMediaSeedlingController", loader)
+            val action = controller.getDeclaredMethod(
+                "executeMediaAction", String::class.java, String::class.java, String::class.java,
+            )
+            HookRuntime.hook("systemui:media-action-source", action, XposedInterface.Hooker { chain ->
+                if (HookRuntime.isLogsEnabled()) {
+                    HookRuntime.info(
+                        "OEM media action: button=${chain.args.getOrNull(1)}, " +
+                            "entrance=${chain.args.getOrNull(2)}",
+                    )
+                }
+                chain.proceed()
+            })
+        }.onFailure { HookRuntime.installWarn("OEM media action diagnostics unavailable", it) }
+    }
+
+    private fun mediaSongSignature(data: Any?): String {
+        val song = runCatching { data?.let { Reflect.call(it, "getSong") }?.toString() }.getOrNull()
+        return "${song?.length ?: -1}/${song?.hashCode()}"
     }
 }
 
@@ -548,6 +607,30 @@ internal object MusicMediaRowHook {
     private var revealPending = false
     @Volatile private var notificationPanelForeground = false
     @Volatile private var panelRefreshRequested = false
+    @Volatile private var panelExpansionObserved = false
+
+    fun snapshotForHotReload(): android.util.Pair<android.util.Pair<Boolean, Boolean>, android.util.Pair<Any?, Any?>> =
+        android.util.Pair.create(
+            android.util.Pair.create(notificationPanelForeground, panelRefreshRequested),
+            android.util.Pair.create(customRowManager, cachedMusicEntry),
+        )
+
+    fun prepareForHotReload() {
+        mainHandler.removeCallbacksAndMessages(null)
+        synchronized(revealLock) { revealPending = false }
+    }
+
+    fun restoreAfterHotReload(snapshot: android.util.Pair<*, *>) {
+        val panel = snapshot.first as? android.util.Pair<*, *>
+        val row = snapshot.second as? android.util.Pair<*, *>
+        if (!panelExpansionObserved) {
+            notificationPanelForeground = panel?.first == true
+            // Treat the first callback in the new generation as a fresh opening event.
+            panelRefreshRequested = false
+        }
+        if (customRowManager == null) customRowManager = row?.first
+        if (cachedMusicEntry == null) cachedMusicEntry = row?.second
+    }
 
     /** Retire only rows whose OEM entry key exactly matches an inactive Seedling media key. */
     fun onMediaSessionStateChanged(key: String, eligible: Boolean) {
@@ -747,6 +830,7 @@ internal object MusicMediaRowHook {
                     // shade is closed and opened again.
                     val isOpening = isNotificationPanel && expansion != null && expansion > 0f && !panelRefreshRequested
                     if (isNotificationPanel && expansion != null) {
+                        panelExpansionObserved = true
                         notificationPanelForeground = expansion > 0f
                         if (expansion <= 0f) {
                             panelRefreshRequested = false
@@ -775,6 +859,7 @@ internal object MusicMediaRowHook {
                     val isNotificationPanel = requestedPanel === notificationPanel
                     val shouldRefresh = isNotificationPanel && isExpanded && !panelRefreshRequested
                     if (isNotificationPanel) {
+                        panelExpansionObserved = true
                         notificationPanelForeground = isExpanded
                         if (isExpanded) panelRefreshRequested = true
                         else MusicPluginHooks.onNotificationCenterHidden()
@@ -813,6 +898,7 @@ internal object MusicMediaRowHook {
                     val result = chain.proceed()
                     val visibility = chain.args.getOrNull(0) as? Int
                     if (visibility != null && visibility != View.VISIBLE) {
+                        panelExpansionObserved = true
                         notificationPanelForeground = false
                         panelRefreshRequested = false
                         MusicPluginHooks.onNotificationCenterHidden()
