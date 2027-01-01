@@ -8,6 +8,8 @@
     <string name="settings_scope_incomplete_summary">请在模块作用域中同时启用 com.android.systemui 和 com.oplus.notificationmanager</string>
     <string name="settings_swipe">防止滑动移除</string>
     <string name="settings_swipe_summary">阻止左右滑动移除媒体卡片</string>
+    <string name="settings_lockscreen_lyrics_whitelist">展示锁屏歌词</string>
+    <string name="settings_lockscreen_lyrics_whitelist_summary">锁屏歌词放行所有媒体播放器</string>
     <string name="settings_native_media_controls">原生媒体通知</string>
     <string name="settings_native_media_controls_summary">开启或关闭安卓原生媒体通知</string>
     <string name="settings_native_media_controls_no_root">无ROOT权限执行命令</string>
@@ -27,6 +29,8 @@
     <string name="settings_media_cover_blurred_background_summary">封面铺满并模糊卡片背景，同时隐藏左上角封面</string>
     <string name="settings_media_cover_adaptive_width">自适应宽度</string>
     <string name="settings_media_cover_adaptive_width_summary">固定封面高度，宽度按封面比例调整</string>
+    <string name="settings_media_panel_on_cover_click">媒体控播面板</string>
+    <string name="settings_media_panel_on_cover_click_summary">在通知中心点击封面开启</string>
     <string name="logs_performance_warning">⚠可能影响性能⚠</string>
     <string name="settings_hide_launcher">隐藏桌面图标</string>
     <string name="settings_hide_launcher_summary">请先在 LSPosed 内关闭\"强制显示桌面图标\"</string>

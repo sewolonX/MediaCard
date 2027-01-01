@@ -39,6 +39,7 @@ import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.basic.rememberTopAppBarState
@@ -325,11 +326,11 @@ private fun MediaCardApp(
 
     val updateHookSetting: (String, Boolean) -> Unit = { key, value ->
         hookSettings = HookFeatureConfig.withValue(hookSettings, key, value)
-        runCatching { prefs?.edit()?.putBoolean(key, value)?.apply() }
+        ignoreFailure { prefs?.edit()?.putBoolean(key, value)?.apply() }
     }
     val updateMediaCoverMode: (HookFeatureConfig.MediaCoverMode) -> Unit = { mode ->
         hookSettings = HookFeatureConfig.withMediaCoverMode(hookSettings, mode)
-        runCatching {
+        ignoreFailure {
             prefs?.edit()?.putString(HookFeatureConfig.MEDIA_COVER_MODE, mode.storedValue)?.apply()
         }
     }
@@ -340,7 +341,7 @@ private fun MediaCardApp(
     val appBarSurface = MiuixTheme.colorScheme.surface
 
     Scaffold(
-        modifier = Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
+        modifier = Modifier.fillMaxSize(),
         topBar = {
             TopAppBar(
                 title = title,
@@ -353,6 +354,7 @@ private fun MediaCardApp(
     ) { padding ->
         SettingsPage(
             modifier = Modifier.fillMaxSize().padding(padding),
+            scrollBehavior = scrollBehavior,
             prefs = prefs,
             scopeSufficient = connection.scopeSufficient,
             settings = hookSettings,
@@ -367,6 +369,7 @@ private fun MediaCardApp(
 @Composable
 private fun SettingsPage(
     modifier: Modifier = Modifier,
+    scrollBehavior: ScrollBehavior,
     prefs: SharedPreferences?,
     scopeSufficient: Boolean?,
     settings: HookFeatureConfig.Settings,
@@ -397,7 +400,8 @@ private fun SettingsPage(
     var launcherHidden by remember { mutableStateOf(isLauncherHidden(context)) }
 
     LazyColumn(
-        modifier = modifier.fillMaxSize().scrollEndHaptic().overScrollVertical(),
+        modifier = modifier.fillMaxSize().scrollEndHaptic().overScrollVertical()
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         userScrollEnabled = true,
@@ -448,6 +452,14 @@ private fun SettingsPage(
                     },
                     onChange = onNativeMediaControlsChange,
                 )
+                SettingsToggle(
+                    titleId = R.string.settings_lockscreen_lyrics_whitelist,
+                    summaryId = R.string.settings_lockscreen_lyrics_whitelist_summary,
+                    checked = settings.lockscreenLyricsWhitelist,
+                    enabled = hookSettingsEnabled,
+                    switchAnimationKey = hookSettingsEnabled,
+                    onChange = { onSettingChange(HookFeatureConfig.LOCKSCREEN_LYRICS_WHITELIST, it) },
+                )
             }
         }
         item {
@@ -469,6 +481,14 @@ private fun SettingsPage(
                     enabled = hookSettingsEnabled && settings.master && settings.mediaCoverMode.supportsAdaptiveWidth,
                     switchAnimationKey = hookSettingsEnabled,
                     onChange = { onSettingChange(HookFeatureConfig.MEDIA_COVER_ADAPTIVE_WIDTH, it) },
+                )
+                SettingsToggle(
+                    titleId = R.string.settings_media_panel_on_cover_click,
+                    summaryId = R.string.settings_media_panel_on_cover_click_summary,
+                    checked = settings.mediaPanelOnCoverClick,
+                    enabled = hookSettingsEnabled && settings.master,
+                    switchAnimationKey = hookSettingsEnabled,
+                    onChange = { onSettingChange(HookFeatureConfig.MEDIA_PANEL_ON_COVER_CLICK, it) },
                 )
             }
         }

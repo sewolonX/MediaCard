@@ -27,6 +27,7 @@ class MediaCardModule : XposedModule() {
     }
 
     override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
+        NativeMusicPanelHook.prepareForHotReload()
         val packageName = targetPackageName
         val classLoader = targetClassLoader
         if (packageName != null && classLoader != null) {
@@ -34,14 +35,28 @@ class MediaCardModule : XposedModule() {
             val target = Pair.create(packageName, classLoader)
             val targetAndPlugin = Pair.create(target, pluginClassLoader)
             val reloadTargets = Pair.create(
-                MusicPluginHooks.prepareForHotReload(),
-                MediaCoverAppearanceHook.snapshotBackgroundClickTargetsForHotReload(),
+                Pair.create(
+                    MusicPluginHooks.prepareForHotReload(),
+                    MediaCoverAppearanceHook.snapshotArtworkModelsForHotReload(),
+                ),
+                Pair.create(
+                    MediaCoverAppearanceHook.snapshotBackgroundClickTargetsForHotReload(),
+                    MusicMediaRowHook.snapshotForHotReload(),
+                ),
             )
-            val managerAndTargets = Pair.create(NativeMusicPanelHook.managerForHotReload(), reloadTargets)
+            val managerAndPlayback = Pair.create(
+                NativeMusicPanelHook.managerForHotReload(),
+                MusicSeedlingPlayback.instancesForHotReload(),
+            )
+            val managerAndTargets = Pair.create(managerAndPlayback, reloadTargets)
             param.setSavedInstanceState(
                 Pair.create(targetAndPlugin, managerAndTargets),
             )
         }
+        MusicSeedlingPlayback.prepareForHotReload()
+        MusicMediaRowHook.prepareForHotReload()
+        MediaCoverAppearanceHook.prepareForHotReload()
+        HookRuntime.detachPreferencesForHotReload()
         HookRuntime.hotReloadInfo("Approving API 102 hot reload")
         return true
     }
@@ -72,35 +87,93 @@ class MediaCardModule : XposedModule() {
             "Hot reload received ${param.oldHookHandles.size} old hooks; " +
                 "removed=$unhooked, unhookFailed=$unhookFailures",
         )
-        val saved = param.savedInstanceState as? Pair<*, *> ?: return
+        val saved = param.savedInstanceState as? Pair<*, *> ?: run {
+            HookRuntime.hotReloadWarn("Hot reload has no saved target state")
+            return
+        }
         val first = saved.first as? Pair<*, *>
         // New state wraps target/plugin loaders and the existing OEM manager; accept the
         // previous target/plugin pair too so cross-version reloads remain compatible.
         val targetAndPlugin = if (first?.first is Pair<*, *>) first else null
-        val target = (targetAndPlugin?.first ?: saved.first) as? Pair<*, *> ?: return
-        val packageName = target.first as? String ?: return
-        val classLoader = target.second as? ClassLoader ?: return
+        val target = (targetAndPlugin?.first ?: saved.first) as? Pair<*, *> ?: run {
+            HookRuntime.hotReloadWarn("Hot reload target pair is unavailable")
+            return
+        }
+        val packageName = target.first as? String ?: run {
+            HookRuntime.hotReloadWarn("Hot reload target package is unavailable")
+            return
+        }
+        val classLoader = target.second as? ClassLoader ?: run {
+            HookRuntime.hotReloadWarn("Hot reload target class loader is unavailable")
+            return
+        }
         val managerAndTargets = saved.second as? Pair<*, *>
         val reloadTargets = managerAndTargets?.second as? Pair<*, *>
-        val savedManager = if (reloadTargets != null) managerAndTargets?.first else saved.second
+        val managerAndPlayback = managerAndTargets?.first as? Pair<*, *>
+        val savedManager = if (managerAndPlayback != null) {
+            managerAndPlayback.first
+        } else if (reloadTargets != null) {
+            managerAndTargets.first
+        } else {
+            saved.second
+        }
         pluginClassLoader = (targetAndPlugin?.second ?: saved.second) as? ClassLoader
         if (targetAndPlugin != null) NativeMusicPanelHook.restoreManager(savedManager)
         installForTarget(packageName, classLoader)
         if (packageName == SYSTEM_UI) {
+            val artAndModels = reloadTargets?.first as? Pair<*, *>
+            val pluginSnapshot = artAndModels?.first as? Pair<*, *>
+            val backgroundAndRow = reloadTargets?.second as? Pair<*, *>
+            (backgroundAndRow?.second as? Pair<*, *>)
+                ?.let(MusicMediaRowHook::restoreAfterHotReload)
+            (managerAndPlayback?.second as? Pair<*, *>)?.let(MusicSeedlingPlayback::restoreInstancesAfterHotReload)
             pluginClassLoader?.let(MusicPluginHooks::install)
-            val albumArtViews = (reloadTargets?.first as? List<*>)
+            val albumArtViews = ((pluginSnapshot?.first ?: artAndModels?.first ?: reloadTargets?.first) as? List<*>)
                 ?.mapNotNull { it as? android.view.View }
                 .orEmpty()
-            MusicPluginHooks.restoreAlbumArtClickRoutingAfterHotReload(albumArtViews)
-            val backgroundTargets = (reloadTargets?.second as? List<*>)
+            val sections = (pluginSnapshot?.second as? List<*>)
                 ?.mapNotNull { item ->
-                    val pair = item as? Pair<*, *> ?: return@mapNotNull null
+                    val pair = savedViewPair(item) ?: return@mapNotNull null
+                    val root = pair.first as? android.view.View ?: return@mapNotNull null
+                    val section = pair.second ?: return@mapNotNull null
+                    root to section
+                }.orEmpty()
+            val artworkModels = (artAndModels?.second as? List<*>)
+                ?.mapNotNull { item ->
+                    val pair = savedViewPair(item) ?: return@mapNotNull null
+                    val cover = pair.first as? android.view.View ?: return@mapNotNull null
+                    val model = pair.second ?: return@mapNotNull null
+                    cover to model
+                }.orEmpty()
+            MusicPluginHooks.restoreAlbumArtClickRoutingAfterHotReload(albumArtViews, sections, artworkModels)
+            val backgroundTargets = ((backgroundAndRow?.first ?: reloadTargets?.second) as? List<*>)
+                ?.mapNotNull { item ->
+                    val pair = savedViewPair(item) ?: return@mapNotNull null
                     val background = pair.first as? android.view.View ?: return@mapNotNull null
                     val cover = pair.second as? android.view.View ?: return@mapNotNull null
                     background to cover
                 }
                 .orEmpty()
+            HookRuntime.hotReloadInfo(
+                "Restoring live media views: covers=${albumArtViews.size}, " +
+                    "sections=${sections.size}, artworkModels=${artworkModels.size}, " +
+                    "backgroundTargets=${backgroundTargets.size}, " +
+                    "notificationPanel=${MusicMediaRowHook.isNotificationCenterForeground()}",
+            )
             MediaCoverAppearanceHook.restoreBackgroundClickTargetsAfterHotReload(backgroundTargets)
+            if (MusicMediaRowHook.isNotificationCenterForeground() &&
+                MusicSeedlingPlayback.hasEligibleMediaSession()
+            ) MusicSeedlingPlayback.scheduleActiveCardRefresh("module-hot-reload", 0L)
+        }
+        HookRuntime.hotReloadInfo("Hot reload restored target: $packageName")
+    }
+
+    private fun savedViewPair(item: Any?): kotlin.Pair<Any?, Any?>? = when (item) {
+        is Pair<*, *> -> item.first to item.second
+        // Earlier generations used Kotlin Pair, whose class may belong to their old loader.
+        else -> item?.takeIf { it.javaClass.name == "kotlin.Pair" }?.let { previous ->
+            runCatching { Reflect.field(previous, "first") to Reflect.field(previous, "second") }
+                .getOrNull()
         }
     }
 
@@ -129,8 +202,8 @@ internal object SystemUiMediaHooks {
     private const val PLUGIN_PACKAGE = "com.oplus.systemui.plugins"
 
     fun install(loader: ClassLoader, onPluginClassLoader: (ClassLoader) -> Unit) {
+        LockscreenLyricsWhitelistHook.install(loader)
         MusicLiveAlertHostHook.install(loader)
-        MusicLockScreenCoverHook.install(loader)
         MusicSeedlingPlayback.install(loader)
         MusicSeedlingServiceHook.install(loader)
         MusicMediaCreationHook.install(loader)

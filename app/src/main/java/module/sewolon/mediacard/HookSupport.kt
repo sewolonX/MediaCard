@@ -10,18 +10,32 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.jvm.javaObjectType
 
 /** Keep the exact media key in local troubleshooting logs so events can be correlated. */
 internal fun mediaKeyForLog(value: String): String = value
 
+internal inline fun ignoreFailure(block: () -> Unit) {
+    try {
+        block()
+    } catch (_: Throwable) {
+        // Optional OEM operations must not interrupt the host's update path.
+    }
+}
+
 internal object HookRuntime {
     @Volatile private var module: XposedModule? = null
     private val installed = ConcurrentHashMap.newKeySet<String>()
+    private val phoneStyleHookHandles = ConcurrentHashMap<String, XposedInterface.HookHandle>()
+    private val phoneStyleHookLock = Any()
     @Volatile private var settings = HookFeatureConfig.Settings()
     @Volatile private var preferences: SharedPreferences? = null
     @Volatile private var preferencesListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private val settingsListeners = CopyOnWriteArrayList<(HookFeatureConfig.Settings) -> Unit>()
+    private val logsEpoch = AtomicLong()
+    private val repeatedDiagnostics = ConcurrentHashMap<String, AtomicLong>()
 
     fun attach(module: XposedModule) {
         this.module = module
@@ -29,37 +43,60 @@ internal object HookRuntime {
 
     fun isLogsEnabled(): Boolean = settings.logsEnabled
 
+    fun currentLogsEpoch(): Long = logsEpoch.get()
+
+    fun changedForLog(previous: AtomicReference<String>, message: String): Boolean {
+        if (!settings.logsEnabled) return false
+        val keyed = "${logsEpoch.get()}\u0000$message"
+        val source = "atomic:${System.identityHashCode(previous)}"
+        val changed = previous.getAndSet(keyed) != keyed
+        countRepeatedDiagnostic(source, changed)
+        return changed
+    }
+
+    fun changedForLog(previous: ConcurrentHashMap<String, String>, key: String, message: String): Boolean {
+        if (!settings.logsEnabled) return false
+        val keyed = "${logsEpoch.get()}\u0000$message"
+        val source = "map:${System.identityHashCode(previous)}:$key"
+        val changed = previous.put(key, keyed) != keyed
+        countRepeatedDiagnostic(source, changed)
+        return changed
+    }
+
+    private fun countRepeatedDiagnostic(source: String, changed: Boolean) {
+        if (changed) {
+            repeatedDiagnostics.remove(source)
+            return
+        }
+        val count = repeatedDiagnostics.computeIfAbsent(source) { AtomicLong(1) }.incrementAndGet()
+        runtimeInfo { "Diagnostic repeated: source=$source;count=$count" }
+    }
+
     fun settingsSnapshot(): HookFeatureConfig.Settings = settings
 
     fun addSettingsListener(listener: (HookFeatureConfig.Settings) -> Unit) {
         settingsListeners.addIfAbsent(listener)
         runCatching { listener(settings) }
-            .onFailure { installWarn("Hook settings listener failed", it) }
+            .onFailure { settingsWarn("Hook settings listener failed", it) }
     }
 
     fun attachPreferences(preferences: SharedPreferences) {
         synchronized(this) {
             this.preferences?.let { old ->
                 preferencesListener?.let { listener ->
-                    runCatching { old.unregisterOnSharedPreferenceChangeListener(listener) }
+                    ignoreFailure { old.unregisterOnSharedPreferenceChangeListener(listener) }
                 }
             }
             this.preferences = preferences
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { changed, key ->
-                if (key == null || key in setOf(
-                        HookFeatureConfig.MASTER,
-                        HookFeatureConfig.SWIPE,
-                        HookFeatureConfig.LOGS,
-                        HookFeatureConfig.MEDIA_COVER_MODE,
-                        HookFeatureConfig.MEDIA_COVER_ADAPTIVE_WIDTH,
-                    )
-                ) {
+                if (key == null || key in HookFeatureConfig.observedPreferenceKeys) {
                     val updated = HookFeatureConfig.read(changed)
                     publishSettings(updated)
                     // Keep setting refresh events visible when the log switch itself is off.
-                    hotReloadInfo(
+                    settingsInfo(
                         "Hook settings refreshed${key?.let { ": $it" } ?: ""}; " +
-                            "logsEnabled=${updated.logsEnabled}",
+                            "logsEnabled=${updated.logsEnabled}; " +
+                            "mediaPanelOnCoverClick=${updated.mediaPanelOnCoverClick}",
                     )
                 }
             }
@@ -70,11 +107,27 @@ internal object HookRuntime {
         }
     }
 
+    /** A reloaded module must not keep the old generation alive through Remote Preferences. */
+    fun detachPreferencesForHotReload() {
+        synchronized(this) {
+            val current = preferences
+            val listener = preferencesListener
+            if (current != null && listener != null) {
+                ignoreFailure { current.unregisterOnSharedPreferenceChangeListener(listener) }
+            }
+            preferences = null
+            preferencesListener = null
+            settingsListeners.clear()
+        }
+    }
+
     private fun publishSettings(updated: HookFeatureConfig.Settings) {
+        val previous = settings
         settings = updated
+        if (!previous.logsEnabled && updated.logsEnabled) logsEpoch.incrementAndGet()
         settingsListeners.forEach { listener ->
             runCatching { listener(updated) }
-                .onFailure { installWarn("Hook settings listener failed", it) }
+                .onFailure { settingsWarn("Hook settings listener failed", it) }
         }
     }
 
@@ -85,16 +138,35 @@ internal object HookRuntime {
 
     fun forgetInstalledHook(id: String) {
         installed.remove(id)
+        phoneStyleHookHandles.remove(id)
     }
 
     fun clearInstalledHooks() {
         installed.clear()
+        phoneStyleHookHandles.clear()
+    }
+
+    fun unhookPhoneStyleTransitionHooks(): Int = synchronized(phoneStyleHookLock) {
+        var removed = 0
+        phoneStyleHookHandles.forEach { (id, handle) ->
+            runCatching { handle.unhook() }
+                .onSuccess {
+                    if (phoneStyleHookHandles.remove(id, handle)) {
+                        installed.remove(id)
+                        removed++
+                    }
+                }
+                .onFailure { settingsWarn("Cannot disable PhoneStyle cover hook $id", it) }
+        }
+        removed
     }
 
     fun hook(key: String, executable: Executable, hooker: XposedInterface.Hooker) {
+        val phoneStyleTransition = HookFeatureConfig.isPhoneStyleTransitionHook(key)
+        if (phoneStyleTransition && !HookFeatureConfig.isHookEnabled(key, settings)) return
         if (!installed.add(key)) return
         runCatching {
-            requireNotNull(module) { "Xposed module runtime is not attached" }
+            val handle = requireNotNull(module) { "Xposed module runtime is not attached" }
                 .hook(executable)
                 .setId(key)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -102,50 +174,67 @@ internal object HookRuntime {
                     if (HookFeatureConfig.isHookEnabled(key, settings)) hooker.intercept(chain)
                     else chain.proceed()
                 })
+            if (!phoneStyleTransition) true else synchronized(phoneStyleHookLock) {
+                if (HookFeatureConfig.isHookEnabled(key, settings)) {
+                    phoneStyleHookHandles[key] = handle
+                    true
+                } else {
+                    handle.unhook()
+                    installed.remove(key)
+                    false
+                }
+            }
+        }.onSuccess {
+            if (it) installInfo("Hook installed: $key")
         }.onFailure {
             installed.remove(key)
             installWarn("Cannot install $key", it)
         }
     }
 
-    // Eager APIs are for already-gated diagnostics and hook-installation paths.
-    fun info(message: String) = write(Log.INFO, message, null)
-    fun warn(message: String, error: Throwable? = null) = write(Log.WARN, message, error)
+    // Legacy eager runtime APIs remain gated at the sink; prefer runtimeInfo/runtimeWarn.
+    fun info(message: String) = write(ModuleLog.Category.RUNTIME, Log.INFO, message, null)
+    fun warn(message: String, error: Throwable? = null) =
+        write(ModuleLog.Category.RUNTIME, Log.WARN, message, error)
 
     /** Build runtime diagnostics only while the user-facing log switch is enabled. */
     fun runtimeInfo(message: () -> String) {
         if (!settings.logsEnabled) return
-        write(Log.INFO, message(), null)
+        write(ModuleLog.Category.RUNTIME, Log.INFO, message(), null)
     }
 
     fun runtimeWarn(error: Throwable? = null, message: () -> String) {
         if (!settings.logsEnabled) return
-        write(Log.WARN, message(), error)
+        write(ModuleLog.Category.RUNTIME, Log.WARN, message(), error)
     }
 
-    // Hook installation and runtime diagnostics follow the user-facing log switch too.
-    fun installInfo(message: String) = info(message)
+    // Hook installation, hot reload and settings-service events are always printed.
+    fun installInfo(message: String) = write(ModuleLog.Category.INSTALL, Log.INFO, message, null)
     fun installWarn(message: String, error: Throwable? = null) =
-        warn(message, error)
+        write(ModuleLog.Category.INSTALL, Log.WARN, message, error)
 
-    // Keep lifecycle and remotely-applied setting diagnostics visible when logs are off.
-    fun hotReloadInfo(message: String) = write(Log.INFO, message, null, keepWhenDisabled = true)
+    fun hotReloadInfo(message: String) = write(ModuleLog.Category.HOT_RELOAD, Log.INFO, message, null)
     fun hotReloadWarn(message: String, error: Throwable? = null) =
-        write(Log.WARN, message, error, keepWhenDisabled = true)
+        write(ModuleLog.Category.HOT_RELOAD, Log.WARN, message, error)
+
+    fun settingsInfo(message: String) = write(ModuleLog.Category.SETTINGS_SERVICE, Log.INFO, message, null)
+    fun settingsWarn(message: String, error: Throwable? = null) =
+        write(ModuleLog.Category.SETTINGS_SERVICE, Log.WARN, message, error)
 
     private fun write(
+        category: ModuleLog.Category,
         priority: Int,
         message: String,
         error: Throwable?,
-        keepWhenDisabled: Boolean = false,
     ) {
-        if (!keepWhenDisabled && !settings.logsEnabled) return
+        if (category == ModuleLog.Category.RUNTIME && !settings.logsEnabled) return
+        val formatted = ModuleLog.format(category, message)
         val active = module
         if (active != null) {
-            runCatching { active.log(priority, "MediaCard-LSP", message, error) }
+            runCatching { active.log(priority, ModuleLog.TAG, formatted, error) }
                 .onSuccess { return }
         }
-        Log.println(priority, "MediaCard-LSP", message + (error?.let { " (${it.javaClass.simpleName})" } ?: ""))
+        ModuleLog.printLogcat(priority, formatted, error)
     }
 }
 

@@ -8,6 +8,8 @@
     <string name="settings_scope_incomplete_summary">Enable both com.android.systemui and com.oplus.notificationmanager in the module scope</string>
     <string name="settings_swipe">Protect against swipe dismissal</string>
     <string name="settings_swipe_summary">Prevent horizontal swipes from dismissing the media card</string>
+    <string name="settings_lockscreen_lyrics_whitelist">Show lock screen lyrics</string>
+    <string name="settings_lockscreen_lyrics_whitelist_summary">Allow all media players to show lock screen lyrics</string>
     <string name="settings_native_media_controls">Native media notifications</string>
     <string name="settings_native_media_controls_summary">Turn Android native media notifications on or off</string>
     <string name="settings_native_media_controls_no_root">No ROOT permission to execute command</string>
@@ -27,6 +29,8 @@
     <string name="settings_media_cover_blurred_background_summary">Use a blurred cover as the card background and hide the separate upper-left cover</string>
     <string name="settings_media_cover_adaptive_width">Adaptive width</string>
     <string name="settings_media_cover_adaptive_width_summary">Keep the cover height fixed and adjust its width to the artwork ratio</string>
+    <string name="settings_media_panel_on_cover_click">Media control panel</string>
+    <string name="settings_media_panel_on_cover_click_summary">Open from the Notification Center cover tap</string>
     <string name="logs_performance_warning">⚠ May affect performance ⚠</string>
     <string name="settings_hide_launcher">Hide desktop icon</string>
     <string name="settings_hide_launcher_summary">Turn off \"Force show desktop icon\" in LSPosed first</string>
