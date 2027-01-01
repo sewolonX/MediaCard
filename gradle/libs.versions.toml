@@ -1,8 +1,8 @@
 [versions]
-agp = "9.7.0-alpha01"
+agp = "9.7.0-alpha02"
 kotlin = "2.5.0"
 libxposed = "102.0.0"
-miuix = "0.9.5-rc06"
+miuix = "0.9.5-rc08"
 activityCompose = "1.14.0-alpha03"
 composeBom = "2026.12.01"
 
