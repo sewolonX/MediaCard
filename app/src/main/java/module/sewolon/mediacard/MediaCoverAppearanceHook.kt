@@ -981,14 +981,19 @@ internal object MediaCoverAppearanceHook {
             state.artworkBackgroundBlurApplied = false
             viewChanged = true
         }
-        if (!background.isClickable) {
-            background.isClickable = true
-            viewChanged = true
+        if (!passArtworkClickToSeedlingCard(cover, background)) {
+            if (!background.isClickable) {
+                background.isClickable = true
+                viewChanged = true
+            }
+            synchronized(backgroundClickTargets) {
+                backgroundClickTargets[background] = WeakReference(cover)
+            }
+            installBackgroundClickTracking(background)
+            if (!background.isAttachedToWindow) {
+                background.post { passArtworkClickToSeedlingCard(cover, background) }
+            }
         }
-        synchronized(backgroundClickTargets) {
-            backgroundClickTargets[background] = WeakReference(cover)
-        }
-        installBackgroundClickTracking(background)
         state.artworkBackgroundApplied = true
         if (constrainedHeight > 0 && HookRuntime.isLogsEnabled()) {
             val boundsSpec = "nativeCardHeight=${state.nativeCardHostHeight};backgroundHeight=$constrainedHeight;" +
@@ -1754,6 +1759,34 @@ internal object MediaCoverAppearanceHook {
         state.nativeBackgroundDrawableFallback = null
         clearBackgroundOutlineLogDedup(state)
         background?.invalidate()
+        return true
+    }
+
+    internal fun restoreSeedlingNativeClickPath(cover: View) {
+        val host = findCardHost(cover) ?: return
+        val backgroundId = resourceId(cover.resources, "bg_1")
+        val background = host.findViewById<View>(backgroundId) ?: return
+        if (!passArtworkClickToSeedlingCard(cover, background)) {
+            background.post { passArtworkClickToSeedlingCard(cover, background) }
+        }
+    }
+
+    /** In the status-bar expansion, the artwork should behave like the native card background. */
+    private fun passArtworkClickToSeedlingCard(cover: View, background: View): Boolean {
+        var parent = background.parent
+        while (parent is View && parent.javaClass.name !=
+            "com.oplus.systemui.plugins.seedling.card.ui.view.CardView"
+        ) parent = parent.parent
+        if (parent !is View) return false
+        restoreBackgroundClickTracking(background)
+        val click = runCatching { readOnClickListener(background) }.getOrNull()
+        if (click?.javaClass?.name == BACKGROUND_CLICK_LISTENER_CLASS) {
+            background.setOnClickListener(unwrapPreviousClickListener(click))
+        }
+        background.isClickable = false
+        cover.isClickable = false
+        synchronized(backgroundClickTargets) { backgroundClickTargets.remove(background) }
+        HookRuntime.runtimeInfo { "Status-bar artwork click passed through to OEM card background" }
         return true
     }
 

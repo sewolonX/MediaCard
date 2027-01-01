@@ -683,6 +683,7 @@ internal object MusicPluginHooks {
             wrapper.nativeListener = unwrappedListener
             view.setOnClickListener(wrapper)
         }
+        MediaCoverAppearanceHook.restoreSeedlingNativeClickPath(view)
     }
 
     internal fun trackedAlbumArtViewsForHotReload(): List<View> =
