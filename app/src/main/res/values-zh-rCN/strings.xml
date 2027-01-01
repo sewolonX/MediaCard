@@ -29,6 +29,8 @@
     <string name="settings_media_cover_blurred_background_summary">封面铺满并模糊卡片背景，同时隐藏左上角封面</string>
     <string name="settings_media_cover_adaptive_width">自适应宽度</string>
     <string name="settings_media_cover_adaptive_width_summary">固定封面高度，宽度按封面比例调整</string>
+    <string name="settings_media_panel_on_cover_click">媒体控播面板</string>
+    <string name="settings_media_panel_on_cover_click_summary">在通知中心点击封面开启</string>
     <string name="logs_performance_warning">⚠可能影响性能⚠</string>
     <string name="settings_hide_launcher">隐藏桌面图标</string>
     <string name="settings_hide_launcher_summary">请先在 LSPosed 内关闭\"强制显示桌面图标\"</string>

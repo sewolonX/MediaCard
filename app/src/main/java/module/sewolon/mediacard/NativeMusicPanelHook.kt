@@ -3,6 +3,7 @@ package module.sewolon.mediacard
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Rect
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
@@ -10,6 +11,8 @@ import android.view.ViewTreeObserver
 import io.github.libxposed.api.XposedInterface
 import java.lang.ref.WeakReference
 import java.lang.reflect.Modifier
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Opens the OEM PhoneStyle media dialog directly from a SystemUI media-card cover. */
 internal object NativeMusicPanelHook {
@@ -35,6 +38,33 @@ internal object NativeMusicPanelHook {
     private var notificationMediaController: Any? = null
     private var detailCoverStartBounds: Rect? = null
     private val panelAnimationFraction = ThreadLocal<Float?>()
+    @Volatile private var systemUiLoader: ClassLoader? = null
+    private val transitionInstallLock = Any()
+    private var transitionsInstalledFor: ClassLoader? = null
+    private val settingsListener: (HookFeatureConfig.Settings) -> Unit = { settings ->
+        if (settings.master && settings.mediaPanelOnCoverClick) {
+            systemUiLoader?.let { loader ->
+                synchronized(transitionInstallLock) {
+                    if (transitionsInstalledFor !== loader) installTransitionHooks(loader)
+                }
+            }
+        } else {
+            val shouldCleanup = synchronized(transitionInstallLock) {
+                val wasInstalled = transitionsInstalledFor != null
+                val removed = HookRuntime.unhookPhoneStyleTransitionHooks()
+                transitionsInstalledFor = null
+                if (removed > 0) HookRuntime.settingsInfo("PhoneStyle cover hooks disabled; removed=$removed")
+                wasInstalled || removed > 0
+            }
+            if (shouldCleanup) {
+                if (Looper.myLooper() == Looper.getMainLooper()) prepareForHotReload()
+                else Handler(Looper.getMainLooper()).post {
+                    val current = HookRuntime.settingsSnapshot()
+                    if (!current.master || !current.mediaPanelOnCoverClick) prepareForHotReload()
+                }
+            }
+        }
+    }
 
     // 1 = expanded PhoneStyle, 0 = collapsed notification card.
     private fun expandedPanelAlpha(openness: Float): Float =
@@ -80,8 +110,29 @@ internal object NativeMusicPanelHook {
     fun managerForHotReload(): Any? = separateQsManager
 
     fun prepareForHotReload() {
-        restoreBackgroundBranch()
-        cleanupTransition()
+        val cleanup = {
+            restoreBackgroundBranch()
+            cleanupTransition()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+            return
+        }
+        // LSPosed calls onHotReloading on a Binder thread. ValueAnimator.cancel() and
+        // transition View cleanup must run on the main Looper before the old hooks go away.
+        val completed = CountDownLatch(1)
+        Handler(Looper.getMainLooper()).post {
+            try {
+                cleanup()
+            } catch (error: Throwable) {
+                HookRuntime.hotReloadWarn("Cannot clean up PhoneStyle transition on main thread", error)
+            } finally {
+                completed.countDown()
+            }
+        }
+        if (!completed.await(2, TimeUnit.SECONDS)) {
+            HookRuntime.hotReloadWarn("PhoneStyle transition cleanup is still pending on main thread")
+        }
     }
 
     fun restoreManager(manager: Any?) {
@@ -89,6 +140,12 @@ internal object NativeMusicPanelHook {
     }
 
     fun install(loader: ClassLoader) {
+        systemUiLoader = loader
+        installManagerCapture(loader)
+        HookRuntime.addSettingsListener(settingsListener)
+    }
+
+    private fun installManagerCapture(loader: ClassLoader) {
         runCatching {
             val managerType = Reflect.findClass(SEPARATE_QS_MANAGER, loader)
             this.managerType = managerType
@@ -112,6 +169,15 @@ internal object NativeMusicPanelHook {
                     chain.thisObject?.let(::captureManager)
                     result
                 })
+            HookRuntime.installInfo("Native PhoneStyle media manager capture hooks installed")
+        }.onFailure {
+            HookRuntime.installWarn("Native PhoneStyle media manager capture unavailable", it)
+        }
+    }
+
+    private fun installTransitionHooks(loader: ClassLoader) {
+        runCatching {
+            managerType?.let(::findExistingManager)?.let(::captureManager)
             val dialogType = Reflect.findClass("com.oplus.systemui.qs.media.OplusQsMediaDialogController", loader)
             val providerType = Reflect.findClass("com.android.systemui.animation.MediaViewProvider", loader)
             val panelAnimatorType = Reflect.findClass("com.android.systemui.animation.OplusMediaPanelAnimator", loader)
@@ -374,6 +440,7 @@ internal object NativeMusicPanelHook {
                     })
             }
             HookRuntime.installInfo("Native PhoneStyle media dialog direct hook installed")
+            transitionsInstalledFor = loader
         }.onFailure {
             HookRuntime.installWarn("Native PhoneStyle media dialog hook unavailable", it)
         }
@@ -381,6 +448,8 @@ internal object NativeMusicPanelHook {
 
     /** Resolves the OEM dialog controller from its Dagger Lazy factory without opening Quick Settings. */
     fun open(albumArtView: View): Boolean {
+        val settings = HookRuntime.settingsSnapshot()
+        if (!settings.master || !settings.mediaPanelOnCoverClick) return false
         val manager = separateQsManager ?: managerType?.let(::findExistingManager)?.also(::captureManager)
             ?: return unavailable("OplusSeparateQSManager was not captured")
         return runCatching {

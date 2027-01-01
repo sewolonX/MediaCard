@@ -482,6 +482,14 @@ private fun SettingsPage(
                     switchAnimationKey = hookSettingsEnabled,
                     onChange = { onSettingChange(HookFeatureConfig.MEDIA_COVER_ADAPTIVE_WIDTH, it) },
                 )
+                SettingsToggle(
+                    titleId = R.string.settings_media_panel_on_cover_click,
+                    summaryId = R.string.settings_media_panel_on_cover_click_summary,
+                    checked = settings.mediaPanelOnCoverClick,
+                    enabled = hookSettingsEnabled && settings.master,
+                    switchAnimationKey = hookSettingsEnabled,
+                    onChange = { onSettingChange(HookFeatureConfig.MEDIA_PANEL_ON_COVER_CLICK, it) },
+                )
             }
         }
         item {

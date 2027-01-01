@@ -28,6 +28,8 @@ internal inline fun ignoreFailure(block: () -> Unit) {
 internal object HookRuntime {
     @Volatile private var module: XposedModule? = null
     private val installed = ConcurrentHashMap.newKeySet<String>()
+    private val phoneStyleHookHandles = ConcurrentHashMap<String, XposedInterface.HookHandle>()
+    private val phoneStyleHookLock = Any()
     @Volatile private var settings = HookFeatureConfig.Settings()
     @Volatile private var preferences: SharedPreferences? = null
     @Volatile private var preferencesListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
@@ -93,7 +95,8 @@ internal object HookRuntime {
                     // Keep setting refresh events visible when the log switch itself is off.
                     settingsInfo(
                         "Hook settings refreshed${key?.let { ": $it" } ?: ""}; " +
-                            "logsEnabled=${updated.logsEnabled}",
+                            "logsEnabled=${updated.logsEnabled}; " +
+                            "mediaPanelOnCoverClick=${updated.mediaPanelOnCoverClick}",
                     )
                 }
             }
@@ -121,16 +124,35 @@ internal object HookRuntime {
 
     fun forgetInstalledHook(id: String) {
         installed.remove(id)
+        phoneStyleHookHandles.remove(id)
     }
 
     fun clearInstalledHooks() {
         installed.clear()
+        phoneStyleHookHandles.clear()
+    }
+
+    fun unhookPhoneStyleTransitionHooks(): Int = synchronized(phoneStyleHookLock) {
+        var removed = 0
+        phoneStyleHookHandles.forEach { (id, handle) ->
+            runCatching { handle.unhook() }
+                .onSuccess {
+                    if (phoneStyleHookHandles.remove(id, handle)) {
+                        installed.remove(id)
+                        removed++
+                    }
+                }
+                .onFailure { settingsWarn("Cannot disable PhoneStyle cover hook $id", it) }
+        }
+        removed
     }
 
     fun hook(key: String, executable: Executable, hooker: XposedInterface.Hooker) {
+        val phoneStyleTransition = HookFeatureConfig.isPhoneStyleTransitionHook(key)
+        if (phoneStyleTransition && !HookFeatureConfig.isHookEnabled(key, settings)) return
         if (!installed.add(key)) return
         runCatching {
-            requireNotNull(module) { "Xposed module runtime is not attached" }
+            val handle = requireNotNull(module) { "Xposed module runtime is not attached" }
                 .hook(executable)
                 .setId(key)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -138,8 +160,18 @@ internal object HookRuntime {
                     if (HookFeatureConfig.isHookEnabled(key, settings)) hooker.intercept(chain)
                     else chain.proceed()
                 })
+            if (!phoneStyleTransition) true else synchronized(phoneStyleHookLock) {
+                if (HookFeatureConfig.isHookEnabled(key, settings)) {
+                    phoneStyleHookHandles[key] = handle
+                    true
+                } else {
+                    handle.unhook()
+                    installed.remove(key)
+                    false
+                }
+            }
         }.onSuccess {
-            installInfo("Hook installed: $key")
+            if (it) installInfo("Hook installed: $key")
         }.onFailure {
             installed.remove(key)
             installWarn("Cannot install $key", it)

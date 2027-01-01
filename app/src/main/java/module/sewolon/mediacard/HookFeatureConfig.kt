@@ -10,6 +10,7 @@ internal object HookFeatureConfig {
     const val LOGS = "logs_enabled"
     const val MEDIA_COVER_MODE = "media_cover_mode"
     const val MEDIA_COVER_ADAPTIVE_WIDTH = "media_cover_adaptive_width"
+    const val MEDIA_PANEL_ON_COVER_CLICK = "media_panel_on_cover_click"
     const val LOCKSCREEN_LYRICS_WHITELIST = "lockscreen_lyrics_whitelist"
 
     val observedPreferenceKeys = setOf(
@@ -18,6 +19,7 @@ internal object HookFeatureConfig {
         LOGS,
         MEDIA_COVER_MODE,
         MEDIA_COVER_ADAPTIVE_WIDTH,
+        MEDIA_PANEL_ON_COVER_CLICK,
         LOCKSCREEN_LYRICS_WHITELIST,
     )
 
@@ -52,6 +54,7 @@ internal object HookFeatureConfig {
         val logsEnabled: Boolean = false,
         val mediaCoverMode: MediaCoverMode = MediaCoverMode.SMALL,
         val mediaCoverAdaptiveWidth: Boolean = false,
+        val mediaPanelOnCoverClick: Boolean = true,
         val lockscreenLyricsWhitelist: Boolean = false,
     )
 
@@ -63,6 +66,7 @@ internal object HookFeatureConfig {
             logsEnabled = prefs.getBoolean(LOGS, false),
             mediaCoverMode = MediaCoverMode.fromStoredValue(prefs.getString(MEDIA_COVER_MODE, null)),
             mediaCoverAdaptiveWidth = prefs.getBoolean(MEDIA_COVER_ADAPTIVE_WIDTH, false),
+            mediaPanelOnCoverClick = prefs.getBoolean(MEDIA_PANEL_ON_COVER_CLICK, true),
             lockscreenLyricsWhitelist = prefs.getBoolean(LOCKSCREEN_LYRICS_WHITELIST, false),
         )
     }
@@ -72,6 +76,7 @@ internal object HookFeatureConfig {
         SWIPE -> settings.copy(swipe = value)
         LOGS -> settings.copy(logsEnabled = value)
         MEDIA_COVER_ADAPTIVE_WIDTH -> settings.copy(mediaCoverAdaptiveWidth = value)
+        MEDIA_PANEL_ON_COVER_CLICK -> settings.copy(mediaPanelOnCoverClick = value)
         LOCKSCREEN_LYRICS_WHITELIST -> settings.copy(lockscreenLyricsWhitelist = value)
         else -> settings
     }
@@ -84,7 +89,13 @@ internal object HookFeatureConfig {
             return settings.lockscreenLyricsWhitelist
         }
         if (!settings.master) return false
+        if (isPhoneStyleTransitionHook(id) && !settings.mediaPanelOnCoverClick) return false
         if (id in swipeProtectionHookIds && !settings.swipe) return false
         return true
     }
+
+    fun isPhoneStyleTransitionHook(id: String): Boolean =
+        id.startsWith("systemui:phone-style-") &&
+            !id.startsWith("systemui:phone-style-manager:") &&
+            id != "systemui:phone-style-plugin-connected"
 }

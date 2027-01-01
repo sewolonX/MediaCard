@@ -33,7 +33,13 @@ private class AlbumArtClickListener(
 ) : View.OnClickListener {
     override fun onClick(view: View) {
         val original = nativeListener
-        if (HookRuntime.settingsSnapshot().master && MusicPluginHooks.routeAlbumArtClick(view, original)) return
+        val settings = HookRuntime.settingsSnapshot()
+        if (settings.master && settings.mediaPanelOnCoverClick &&
+            MusicPluginHooks.routeAlbumArtClick(view, original)
+        ) return
+        if (settings.master && !settings.mediaPanelOnCoverClick) {
+            if (MusicPluginHooks.routeNotificationCenterCoverToCardClick(view)) return
+        }
         original?.onClick(view)
     }
 }
@@ -563,6 +569,33 @@ internal object MusicPluginHooks {
     private fun readOnClickListener(view: View): View.OnClickListener? {
         val listenerInfo = Reflect.field(view, "mListenerInfo") ?: return null
         return Reflect.field(listenerInfo, "mOnClickListener") as? View.OnClickListener
+    }
+
+    /** The OEM's Notification Center app-launch listener belongs to the card page. */
+
+    internal fun routeNotificationCenterCoverToCardClick(cover: View): Boolean {
+        if (!MusicMediaRowHook.isNotificationCenterForeground() ||
+            cover.context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
+        ) return false
+        return routeCoverToCardClick(cover, "Notification Center")
+    }
+
+    private fun routeCoverToCardClick(cover: View, surface: String): Boolean = runCatching {
+        var page: View = cover
+        while (page.javaClass.name !=
+            "com.oplus.systemui.plugins.shared.template.section.media.MediaPlayerCardPageRootView") {
+            page = page.parent as? View ?: return false
+        }
+        val listener = readOnClickListener(page) ?: return false
+        val handled = page.performClick()
+        HookRuntime.runtimeInfo {
+            "$surface cover forwarded to OEM card click: handled=$handled, " +
+                "listener=${listener.javaClass.name}"
+        }
+        handled
+    }.getOrElse {
+        HookRuntime.runtimeWarn(it) { "Cannot forward $surface cover click to OEM card" }
+        false
     }
 
     /** Route clicks from the exact album-art image according to the active SystemUI surface. */

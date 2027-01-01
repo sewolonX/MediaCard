@@ -29,6 +29,8 @@
     <string name="settings_media_cover_blurred_background_summary">Use a blurred cover as the card background and hide the separate upper-left cover</string>
     <string name="settings_media_cover_adaptive_width">Adaptive width</string>
     <string name="settings_media_cover_adaptive_width_summary">Keep the cover height fixed and adjust its width to the artwork ratio</string>
+    <string name="settings_media_panel_on_cover_click">Media control panel</string>
+    <string name="settings_media_panel_on_cover_click_summary">Open from the Notification Center cover tap</string>
     <string name="logs_performance_warning">⚠ May affect performance ⚠</string>
     <string name="settings_hide_launcher">Hide desktop icon</string>
     <string name="settings_hide_launcher_summary">Turn off \"Force show desktop icon\" in LSPosed first</string>
